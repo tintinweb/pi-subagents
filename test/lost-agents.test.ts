@@ -28,6 +28,33 @@ import { ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
+/** A working `pi.events`, recording what was emitted, so the RPC handlers answer. */
+function eventBus() {
+  const listeners = new Map<string, Set<(data: any) => void>>();
+  const emitted: [string, any][] = [];
+  return {
+    emitted,
+    on: (channel: string, handler: (data: any) => void) => {
+      if (!listeners.has(channel)) listeners.set(channel, new Set());
+      listeners.get(channel)!.add(handler);
+      return () => listeners.get(channel)?.delete(handler);
+    },
+    emit: (channel: string, data: any) => {
+      emitted.push([channel, data]);
+      for (const handler of listeners.get(channel) ?? []) handler(data);
+    },
+  };
+}
+
+/** One request/reply round trip on `channel`. */
+async function rpc(bus: ReturnType<typeof eventBus>, channel: string, params: Record<string, unknown>) {
+  let reply: any;
+  bus.on(`${channel}:reply:r1`, (data) => { reply = data; });
+  bus.emit(channel, { requestId: "r1", ...params });
+  await vi.waitFor(() => expect(reply).toBeDefined());
+  return reply;
+}
+
 let hermetic: Hermetic | undefined;
 /** The most recently booted extension, so teardown runs even when a test throws. */
 let booted: Map<string, any> | undefined;
@@ -85,13 +112,15 @@ function settleWith(text: string, file: string | undefined) {
 function boot(branch: any[]) {
   const { pi, tools, lifecycle } = makePi();
   pi.appendEntry = vi.fn((customType: string, data: unknown) => branch.push({ type: "custom", customType, data }));
+  const bus = eventBus();
+  pi.events = bus;
   subagentsExtension(pi);
   booted = lifecycle;
   const context = ctx({ sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => branch) } });
   const agent = (params: Record<string, unknown>) =>
     tools.get("Agent").execute("tc", { description: "Audit the parser", subagent_type: "Explore", ...params }, undefined, undefined, context);
   const start = () => lifecycle.get("session_start")?.({ type: "session_start", reason: "resume" }, context);
-  return { pi, tools, lifecycle, context, agent, start };
+  return { pi, bus, tools, lifecycle, context, agent, start };
 }
 
 /** The process dies: no shutdown, no settle. */
@@ -157,6 +186,24 @@ describe("a background agent the previous session lost", () => {
 
     expect(lostNotices(second.pi)).toHaveLength(1);
     expect(lostNotices(second.pi)[0][0].content).toContain(`<task-id>${id}</task-id>`);
+  });
+
+  it("tells RPC listeners the session ended it, and answers get from its saved record", async () => {
+    const branch: any[] = [];
+    const { id, first } = await startBackground(branch);
+    await first.start();
+    await first.lifecycle.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, first.context);
+    delete (globalThis as any)[MANAGER_KEY];
+    booted = undefined;
+    // The shutdown's own stop, as listeners see it: not a user's.
+    const failed = first.bus.emitted.find(([channel, data]) => channel === "subagents:failed" && data.id === id);
+    expect(failed?.[1]).toMatchObject({ status: "stopped", stopReason: "session_end" });
+
+    // The next session no longer holds the agent; `get` answers from the record.
+    const second = boot(branch);
+    await second.start();
+    const reply = await rpc(second.bus, "subagents:rpc:get", { agentId: id });
+    expect(reply).toMatchObject({ success: true, data: { agent: { id, status: "stopped", stopReason: "session_end", saved: true } } });
   });
 
   it("is not reported again when the session is reopened a second time", async () => {

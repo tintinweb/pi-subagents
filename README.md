@@ -959,6 +959,8 @@ Every agent-lifecycle event (`created`, `started`, `completed`, `failed`, `steer
 | `result`, `error` | When the run produced them |
 | `structuredJson` | The validated `StructuredOutput` report as JSON text. Only when the spawn passed a schema (`options.structuredOutput`) and the agent produced a valid report. Use it instead of parsing `result`, which is prose and can have extra text appended, such as the worktree branch note |
 | `sessionFile` | The agent's pi session file. Only when the session is saved to disk |
+| `stopReason` | `session_end` on a `stopped` agent that the session shutting down stopped, not the user or a caller |
+| `saved` | `true` when `subagents:rpc:get` answered from the session's saved record, because the agent is no longer in memory. `toolUses` then reads `0`, and `tokens` and `usage` are absent: they are not saved |
 | `tokens` | Display total, `{ input, output, total }` — see the note below. Absent when nothing was produced |
 | `usage` | The run's spend as a pi `Usage`: token counts including `cacheRead`, plus `cost.total` in USD. Includes the spend of every agent below this one. Absent when nothing was spent |
 | `ownUsage` | Same shape as `usage`, for this agent's own spend only. Absent when this agent spent nothing |
@@ -984,6 +986,8 @@ An agent's `tokens` and `usage` include the spend of every agent below it, so ad
 | `toolCallId` | Tool-started runs only; absent on `--subagents-workflow-file` |
 | `completedAt` | Once the run settles |
 | `error`, `failures` | When the run failed |
+| `stopReason` | `session_end` on a `killed` run that the session shutting down stopped, not the user |
+| `saved` | `true` when `subagents:rpc:workflow_get` answered from the session's saved run record, because the run is no longer in memory. Its counts then read `0`, and `agents` and `logs` are empty |
 | `args` | `subagents:workflow_started` only, when the call passed `args` |
 | `result` | `subagents:workflow_settled` only, when the run completed and the script returned a value |
 

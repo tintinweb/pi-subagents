@@ -243,6 +243,8 @@ It takes an id only, enforces the same top-level ownership guard as stop, and an
 
 `subagents:rpc:get` `{ requestId, agentId }` replies `{ agent }`. `subagents:rpc:list` `{ requestId }` replies `{ agents }`. Both return the [agent fields](../README.md#agent-fields) the lifecycle events carry, built by the same `toSubagentInfo` (`src/subagent-info.ts`). Use them when your extension loaded after the events it needed had already fired. Detect them with `features.includes("get")` / `"list"` on the `ping` reply.
 
+`get` also answers for an agent no longer in memory: evicted after it finished, or from before a `/reload` or a restart. It reads the agent's latest `subagents:record` entry on the session's branch and replies with `saved: true`. An agent the previous session lost reads as `stopped` with `stopReason: "session_end"`, as it does for the model. `list` stays in-memory only. Detect the fallback with `features.includes("saved-records")`.
+
 `list` returns every agent the manager holds, in any status, nested and workflow agents included. Filter on `status`, `parentAgentId` and `workflowId` yourself.
 
 A record stays readable until the manager removes it: 10 minutes after the agent finishes (`cleanup` in `src/agent-manager.ts`; a nested agent's waits for its parent's record to go), or sooner, at a session start or switch, if its result was consumed (`clearCompleted(true)` keeps records whose result was not read). After that, `get` returns `Agent not found`, and only a top-level agent's saved `subagents:record` session entry remains.
@@ -329,7 +331,7 @@ pi.events.emit("subagents:rpc:workflow_list", { requestId });
 // reply data: { workflows: WorkflowInfo[] }  — summaries only, no agents[] or result
 ```
 
-`workflow_get` on an unknown id replies `{ success: false, error: "Workflow not found" }`. Both are reads with no ownership check — a run is top-level. `WorkflowAgentInfo` is a fixed public subset of the internal entry: the churn-prone fields the dialog uses (`lastProgressAt`, `promptPreview`, `attempt`, …) and the runtime's internal `wf-agent-N` handle are not exposed, and `model` is the effective model once the child's session reports one. Its `recordId` is the join back to that child's own agent-lifecycle events (their `id`), so an observer can pair the per-agent snapshot with the live `subagents:usage` / `completed` stream. Detect the surface with `features.includes("workflow-events")` / `"workflow-get"` / `"workflow-list"` / `"workflow-result"` / `"workflow-args"` / `"workflow-logs"` on the `ping` reply. A new log line bumps `version`, so a poller can skip a reply whose `version` it has already rendered. A settled run stays in `list` and `get` for the rest of the session — runs are evicted only at session shutdown, unlike agent records, which are swept about ten minutes after they finish.
+`workflow_get` on an unknown id replies `{ success: false, error: "Workflow not found" }`. Both are reads with no ownership check — a run is top-level. `WorkflowAgentInfo` is a fixed public subset of the internal entry: the churn-prone fields the dialog uses (`lastProgressAt`, `promptPreview`, `attempt`, …) and the runtime's internal `wf-agent-N` handle are not exposed, and `model` is the effective model once the child's session reports one. Its `recordId` is the join back to that child's own agent-lifecycle events (their `id`), so an observer can pair the per-agent snapshot with the live `subagents:usage` / `completed` stream. Detect the surface with `features.includes("workflow-events")` / `"workflow-get"` / `"workflow-list"` / `"workflow-result"` / `"workflow-args"` / `"workflow-logs"` on the `ping` reply. A new log line bumps `version`, so a poller can skip a reply whose `version` it has already rendered. A settled run stays in `list` and `get` for the rest of the session — runs are evicted only at session shutdown, unlike agent records, which are swept about ten minutes after they finish. After a `/reload` or a restart, `workflow_get` still answers for a `SubagentWorkflow` run of this session from its `subagents:workflow-run` record, with `saved: true`; a run the previous session lost reads as `killed` with `stopReason: "session_end"`. `workflow_list` lists only the runs in memory.
 
 ## The manager registry
 
@@ -366,6 +368,7 @@ Everything added since kept version `2`, because each addition left existing cal
 | `workflow-result` | `subagents:workflow_settled` and `workflow_get` carry the script's return value as `result` |
 | `workflow-args` | `subagents:workflow_started` and `workflow_get` carry the call's `args` |
 | `workflow-logs` | `workflow_get` returns the script's `log()` lines as `logs` |
+| `saved-records` | `get` and `workflow_get` answer from the session's saved records once an agent or run is no longer in memory (`saved: true`), and both carry `stopReason` |
 
 Check with `features.includes(...)`. Entries are only ever added, so a feature present today stays present. A reply without `features` comes from an older build. Model scope and stop's ownership check are older than `features` and have no entry.
 

@@ -4,7 +4,7 @@
  * contract other extensions read (docs/rpc.md), and must be deliberate.
  */
 import { describe, expect, it } from "vitest";
-import { toSubagentInfo } from "../src/subagent-info.js";
+import { savedSubagentInfo, toSubagentInfo } from "../src/subagent-info.js";
 import type { AgentRecord } from "../src/types.js";
 
 function record(over: Partial<AgentRecord> = {}): AgentRecord {
@@ -35,6 +35,7 @@ describe("toSubagentInfo", () => {
       error: "late warning",
       structuredJson: '{"verdict":"FAIL"}',
       sessionFile: "/sessions/a1.jsonl",
+      stopReason: "session_end",
       lifetimeUsage: { input: 100, output: 50, cacheWrite: 10, cacheRead: 900, cost: 0.01 },
       ownUsage: { input: 40, output: 20, cacheWrite: 0, cacheRead: 300, cost: 0.004 },
       // Internal fields that must never reach a listener.
@@ -45,7 +46,7 @@ describe("toSubagentInfo", () => {
 
     expect(Object.keys(info).sort()).toEqual([
       "completedAt", "depth", "description", "durationMs", "error", "id", "ownUsage", "parentAgentId",
-      "result", "sessionFile", "startedAt", "status", "structuredJson", "tokens", "toolUses",
+      "result", "sessionFile", "startedAt", "status", "stopReason", "structuredJson", "tokens", "toolUses",
       "type", "usage", "workflowId",
     ]);
     expect(info).toMatchObject({
@@ -72,5 +73,26 @@ describe("toSubagentInfo", () => {
     ]);
     expect(info.depth).toBe(1);
     expect(info.durationMs).toBe(500);
+  });
+});
+
+describe("savedSubagentInfo", () => {
+  const entry = { id: "a1", type: "Explore", description: "audit", startedAt: 1000, sessionFile: "/s/a1.jsonl", outputFile: "/tmp/a1.output", handle: "explore" };
+
+  it("reads a lost running record as stopped by the session ending", () => {
+    const info = savedSubagentInfo({ ...entry, status: "running" });
+
+    expect(info).toEqual({
+      id: "a1", type: "Explore", description: "audit", status: "stopped", depth: 1,
+      startedAt: 1000, durationMs: 0, toolUses: 0, sessionFile: "/s/a1.jsonl",
+      stopReason: "session_end", saved: true,
+    });
+  });
+
+  it("keeps a settled record's status, result and times", () => {
+    const info = savedSubagentInfo({ ...entry, status: "completed", completedAt: 4000, result: "done" });
+
+    expect(info).toMatchObject({ status: "completed", result: "done", completedAt: 4000, durationMs: 3000, saved: true });
+    expect("stopReason" in info).toBe(false);
   });
 });

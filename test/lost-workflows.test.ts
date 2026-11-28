@@ -27,6 +27,33 @@ import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helper
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
+/** A working `pi.events`, recording what was emitted, so the RPC handlers answer. */
+function eventBus() {
+  const listeners = new Map<string, Set<(data: any) => void>>();
+  const emitted: [string, any][] = [];
+  return {
+    emitted,
+    on: (channel: string, handler: (data: any) => void) => {
+      if (!listeners.has(channel)) listeners.set(channel, new Set());
+      listeners.get(channel)!.add(handler);
+      return () => listeners.get(channel)?.delete(handler);
+    },
+    emit: (channel: string, data: any) => {
+      emitted.push([channel, data]);
+      for (const handler of listeners.get(channel) ?? []) handler(data);
+    },
+  };
+}
+
+/** One request/reply round trip on `channel`. */
+async function rpc(bus: ReturnType<typeof eventBus>, channel: string, params: Record<string, unknown>) {
+  let reply: any;
+  bus.on(`${channel}:reply:r1`, (data) => { reply = data; });
+  bus.emit(channel, { requestId: "r1", ...params });
+  await vi.waitFor(() => expect(reply).toBeDefined());
+  return reply;
+}
+
 const script =
   'export const meta = { name: "audit", description: "two steps" };\n' +
   'await agent("first", { label: "a" });\n' +
@@ -62,13 +89,15 @@ function boot(branch: any[]) {
   delete (globalThis as any)[MANAGER_KEY];
   const { pi, tools, lifecycle } = makePi();
   pi.appendEntry = vi.fn((customType: string, data: unknown) => branch.push({ type: "custom", customType, data }));
+  const bus = eventBus();
+  pi.events = bus;
   subagentsExtension(pi);
   const context = ctx({ cwd: hermetic.dir, sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => branch) } });
   const shutdown = () => lifecycle.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, context);
   activations.push(shutdown);
   const workflow = (params: Record<string, unknown>) => tools.get("SubagentWorkflow").execute("tc-wf", params, undefined, undefined, context);
   const start = () => lifecycle.get("session_start")?.({ type: "session_start", reason: "resume" }, context);
-  return { pi, workflow, start, shutdown };
+  return { pi, bus, workflow, start, shutdown };
 }
 
 const runs = (branch: any[]) => branch.filter((e) => e.customType === WORKFLOW_RUN_ENTRY_TYPE).map((e) => e.data);
@@ -148,6 +177,26 @@ describe("a workflow run the previous session lost", () => {
     await second.start();
 
     expect(lostNotices(second.pi)).toHaveLength(1);
+  });
+
+  it("tells RPC listeners the session ended it, and answers workflow_get from its saved record", async () => {
+    agentsSettle(1);
+    const branch: any[] = [];
+    const { runId, first } = await startRun(branch, 2);
+    await first.start();
+    await first.shutdown();
+    await vi.waitFor(() =>
+      expect(first.bus.emitted.find(([channel]) => channel === "subagents:workflow_settled")?.[1]).toMatchObject({
+        id: runId,
+        status: "killed",
+        stopReason: "session_end",
+      }),
+    );
+
+    const second = boot(branch);
+    await second.start();
+    const reply = await rpc(second.bus, "subagents:rpc:workflow_get", { workflowId: runId });
+    expect(reply).toMatchObject({ success: true, data: { workflow: { id: runId, name: "audit", status: "killed", stopReason: "session_end", saved: true } } });
   });
 
   it("is not reported again when the session is reopened a second time", async () => {

@@ -56,7 +56,7 @@ import {
   type WorkflowToolExposureMode,
 } from "./settings.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
-import { toSubagentInfo } from "./subagent-info.js";
+import { savedSubagentInfo, toSubagentInfo } from "./subagent-info.js";
 import { type AgentInvocation, type AgentMentionMode, type AgentRecord, type CacheRetentionSetting, type JoinMode, type NotificationDetails, type SubagentType, THINKING_LEVELS, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
@@ -96,7 +96,7 @@ import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, savedRunResumable, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { workflowToolDescription } from "./workflow/tool-description.js";
-import { toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
+import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 
@@ -944,6 +944,10 @@ export default function (pi: ExtensionAPI) {
           spawn: spawnTopLevel,
           awaitStartup: (id) => manager.awaitStartup(id),
           getRecord: (id) => manager.getRecord(id),
+          getSaved: (id) => {
+            const entry = currentCtx && latestAgentRecordEntries(currentCtx.sessionManager.getBranch()).find((e) => e.id === id);
+            return entry ? savedSubagentInfo(entry) : undefined;
+          },
           listAgents: () => manager.listAgents(),
           isNotificationPending: (id) => {
             const record = manager.getRecord(id);
@@ -980,7 +984,9 @@ export default function (pi: ExtensionAPI) {
         workflows: {
           get: (id) => {
             const task = workflowTasks.get(id);
-            return task ? toWorkflowDetail(task) : undefined;
+            if (task) return toWorkflowDetail(task);
+            const entry = currentCtx && latestWorkflowRunEntries(currentCtx.sessionManager.getBranch()).find((e) => e.runId === id);
+            return entry ? savedWorkflowDetail(entry) : undefined;
           },
           list: () => [...workflowTasks.values()].map(task => toWorkflowInfo(task)),
         },
