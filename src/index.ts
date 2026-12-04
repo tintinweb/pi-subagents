@@ -243,6 +243,21 @@ function buildDetails(
   };
 }
 
+/** AgentDetails for a run answered from its saved record, which keeps no usage stats. */
+function savedRecordDetails(saved: AgentRecordEntryData): AgentDetails {
+  return {
+    displayName: getDisplayName(saved.type),
+    description: saved.description,
+    subagentType: saved.type,
+    toolUses: 0,
+    tokens: "",
+    durationMs: (saved.completedAt ?? saved.startedAt) - saved.startedAt,
+    status: saved.status,
+    agentId: saved.id,
+    error: saved.error,
+  };
+}
+
 /** Build notification details for the custom message renderer. */
 function buildNotificationDetails(record: AgentRecord, resultMaxLen: number, activity?: AgentActivity): NotificationDetails {
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
@@ -3156,7 +3171,7 @@ Terse command-style prompts produce shallow, generic work.
         const saved = findAgentRecordEntry(ctx, savedId, tombstone === undefined);
         if (saved) {
           outbox.cancel(saved.id);
-          return textResult(formatSavedAgentRecord(saved));
+          return textResult(formatSavedAgentRecord(saved), savedRecordDetails(saved));
         }
       }
       if (!record || !isTopLevelAgent(record)) {
@@ -3219,7 +3234,10 @@ Terse command-style prompts produce shallow, generic work.
         }
       }
 
-      return textResult(output);
+      // `details` carries the id and status for hosts that track agents from tool
+      // results: reading the result cancels the completion notification, which
+      // was otherwise their only sign that the agent finished.
+      return textResult(output, buildDetails({ displayName, description: record.description, subagentType: record.type }, record));
     },
   }));
 
