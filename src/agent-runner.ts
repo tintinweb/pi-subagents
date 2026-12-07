@@ -867,6 +867,53 @@ function reopenSession(file: string, parentSessionFile: string | undefined, sess
   return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
 }
 
+interface ParentModelRegistryLike {
+  getRegisteredProviderIds?: () => readonly string[];
+  getModel?: (provider: string, modelId: string) => unknown;
+}
+
+interface PendingProviderRuntime {
+  pendingProviderRegistrations?: Array<{ name: string; extensionPath: string }>;
+  pendingNativeProviderRegistrations?: Array<{ provider: { id: string }; extensionPath: string }>;
+  pendingVirtualModelRegistrations?: Array<{
+    definition: { provider: string; id: string };
+    extensionPath: string;
+  }>;
+}
+
+/**
+ * Strip child extension provider and virtual-model registrations that would
+ * overwrite live parent state on the shared `ModelRuntime` (or leak from
+ * extensions excluded via `extensions:` / `exclude_extensions:`).
+ */
+export function pruneChildProviderRegistrations(
+  loaded: LoadExtensionsResult,
+  parentRegistry: ParentModelRegistryLike | undefined,
+): void {
+  const keptPaths = new Set(loaded.extensions.map((ext) => ext.path));
+  const parentProviders = new Set(parentRegistry?.getRegisteredProviderIds?.() ?? []);
+  const runtime = loaded.runtime as unknown as PendingProviderRuntime | undefined;
+  if (!runtime) return;
+
+  if (Array.isArray(runtime.pendingProviderRegistrations)) {
+    runtime.pendingProviderRegistrations = runtime.pendingProviderRegistrations.filter(
+      (entry) => keptPaths.has(entry.extensionPath) && !parentProviders.has(entry.name),
+    );
+  }
+  if (Array.isArray(runtime.pendingNativeProviderRegistrations)) {
+    runtime.pendingNativeProviderRegistrations = runtime.pendingNativeProviderRegistrations.filter(
+      (entry) => keptPaths.has(entry.extensionPath) && !parentProviders.has(entry.provider.id),
+    );
+  }
+  if (Array.isArray(runtime.pendingVirtualModelRegistrations)) {
+    runtime.pendingVirtualModelRegistrations = runtime.pendingVirtualModelRegistrations.filter(
+      (entry) =>
+        keptPaths.has(entry.extensionPath) &&
+        parentRegistry?.getModel?.(entry.definition.provider, entry.definition.id) === undefined,
+    );
+  }
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -1344,6 +1391,14 @@ export async function runAgent(
   // modelRuntime, but ExtensionContext still exposes only the registry facade.
   // Pass both so the full supported Pi range retains the parent's providers.
   const parentModelRuntime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
+  // Prune before createAgentSession binds extensions onto the shared runtime:
+  // re-registering a parent-owned provider (such as a stateful ACP bridge)
+  // replaces its live turn state mid-flight, and excluded extensions still ran
+  // their factories before extensionsOverride filtered them out.
+  pruneChildProviderRegistrations(
+    loader.getExtensions(),
+    (parentModelRuntime ?? ctx.modelRegistry) as ParentModelRegistryLike | undefined,
+  );
   const sessionOpts: Parameters<typeof createAgentSession>[0] & {
     modelRegistry: ExtensionContext["modelRegistry"];
     modelRuntime?: unknown;
