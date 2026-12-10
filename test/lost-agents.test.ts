@@ -120,7 +120,14 @@ function boot(branch: any[]) {
   const agent = (params: Record<string, unknown>) =>
     tools.get("Agent").execute("tc", { description: "Audit the parser", subagent_type: "Explore", ...params }, undefined, undefined, context);
   const start = () => lifecycle.get("session_start")?.({ type: "session_start", reason: "resume" }, context);
-  return { pi, bus, tools, lifecycle, context, agent, start };
+  // A user prompt: what `before_agent_start` adds goes out with it and lands on
+  // the branch, as pi saves it at `message_end`.
+  const prompt = async () => {
+    const message = (await lifecycle.get("before_agent_start")?.({ type: "before_agent_start", prompt: "next" }, context))?.message;
+    if (message) branch.push({ type: "custom_message", ...message });
+    return message;
+  };
+  return { pi, bus, tools, lifecycle, context, agent, start, prompt };
 }
 
 /** The process dies: no shutdown, no settle. */
@@ -130,10 +137,6 @@ function crash() {
 }
 
 const records = (branch: any[]) => branch.filter((e) => e.customType === AGENT_RECORD_ENTRY_TYPE).map((e) => e.data);
-/** The lost-agent notices sent on session_start, as `[message, options]`. */
-const lostNotices = (pi: any) =>
-  pi.sendMessage.mock.calls.filter(([m]: any[]) => m.customType === "subagent-notification" && String(m.content).includes("previous session ended"));
-
 /** Start a background agent in a first activation and return its id. */
 async function startBackground(branch: any[], file: string | undefined = sessionFile) {
   runUntilAborted(file);
@@ -158,10 +161,8 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const notices = lostNotices(second.pi);
-    expect(notices).toHaveLength(1);
-    const [message, options] = notices[0];
-    expect(options).toEqual({ deliverAs: "nextTurn" });
+    const message = await second.prompt();
+    expect(message).toBeDefined();
     expect(message.content).toContain(`<task-id>${id}</task-id>`);
     expect(message.content).toContain("<status>Stopped</status>");
     expect(message.content).toContain(`Background agent "Audit the parser" didn't finish before the previous session ended`);
@@ -169,7 +170,9 @@ describe("a background agent the previous session lost", () => {
     expect(message.details).toMatchObject({ id, status: "stopped" });
     // The row's collapsed preview is its first line: whether it can be resumed.
     expect(message.details.resultPreview.split("\n")[0]).toBe("lost when the previous session ended — resume with Agent({ resume })");
-    expect(records(branch).at(-1)).toMatchObject({ id, status: "stopped", stopReason: "session_end", lostNoticeSent: true });
+    // Not repeated once in the session, and no marker entry: the notice is the record.
+    expect(await second.prompt()).toBeUndefined();
+    expect(records(branch).at(-1)).toMatchObject({ id, status: "running" });
   });
 
   it("is reported after the session shut down while it ran", async () => {
@@ -184,8 +187,7 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    expect(lostNotices(second.pi)).toHaveLength(1);
-    expect(lostNotices(second.pi)[0][0].content).toContain(`<task-id>${id}</task-id>`);
+    expect((await second.prompt())?.content).toContain(`<task-id>${id}</task-id>`);
   });
 
   it("tells RPC listeners the session ended it, and answers get from its saved record", async () => {
@@ -212,12 +214,13 @@ describe("a background agent the previous session lost", () => {
     crash();
     const second = boot(branch);
     await second.start();
+    expect(await second.prompt()).toBeDefined();
     crash();
 
     const third = boot(branch);
     await third.start();
 
-    expect(lostNotices(third.pi)).toHaveLength(0);
+    expect(await third.prompt()).toBeUndefined();
   });
 
   it("says it cannot be resumed when its session file is gone", async () => {
@@ -229,7 +232,7 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const [message] = lostNotices(second.pi)[0];
+    const message = await second.prompt();
     expect(message.content).toContain("It cannot be resumed — its session is gone.");
     expect(message.content).not.toContain("Resume it by calling");
     expect(message.details.resultPreview.split("\n")[0]).toBe("lost when the previous session ended — cannot be resumed: its session is gone");
@@ -270,18 +273,20 @@ describe("a background agent the previous session lost", () => {
     const branch: any[] = Array.from({ length: 21 }, (_, i) => ({
       type: "custom",
       customType: AGENT_RECORD_ENTRY_TYPE,
-      data: { id: `agent-${i}`, type: "Explore", description: `task ${i}`, status: "running", startedAt: 0 },
+      data: { id: `agent-${i}`, type: "Explore", description: `task ${i}`, status: "running", startedAt: 0, background: true },
     }));
 
     const session = boot(branch);
     await session.start();
 
-    const notices = lostNotices(session.pi);
-    expect(notices).toHaveLength(1);
-    expect(notices[0][0].content).toContain("21 background agents didn't finish before the previous session ended");
-    expect(notices[0][0].content).toContain("<status>Stopped</status>");
-    expect(notices[0][0].content).toContain("agent-20: task 20");
-    expect(notices[0][0].content).not.toContain("<task-id>");
+    const message = await session.prompt();
+    expect(message.content).toContain("21 background agents didn't finish before the previous session ended");
+    expect(message.content).toContain("<status>Stopped</status>");
+    expect(message.content).toContain("agent-20: task 20");
+    expect(message.content).not.toContain("<task-id>");
+    // The summary still names every id in its details, so none is reported twice.
+    crash();
+    expect(await boot(branch).prompt()).toBeUndefined();
   });
 
   it("does not carry a resumed agent's previous run into its running record", async () => {
@@ -316,7 +321,7 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const [message] = lostNotices(second.pi)[0];
+    const message = await second.prompt();
     expect(message.content).toContain(`<task-id>${id}</task-id>\n<output-file>${outputFile}</output-file>\n<status>`);
     expect(message.content).toContain("or check its output file for partial work, before assuming the task landed.");
     expect(message.details.outputFile).toBe(outputFile);
@@ -332,7 +337,7 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const [message] = lostNotices(second.pi)[0];
+    const message = await second.prompt();
     expect(message.content).not.toContain("<output-file>");
     expect(message.content).not.toContain("output file");
     expect(message.details.outputFile).toBeUndefined();
@@ -348,8 +353,56 @@ describe("a background agent the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const [message] = lostNotices(second.pi)[0];
+    const message = await second.prompt();
     expect(message.content).toContain("It cannot be resumed — its session is gone. Check its output file for partial work.");
+  });
+
+  it("is reported again when the session ended before the notice reached the model", async () => {
+    const branch: any[] = [];
+    const { id } = await startBackground(branch);
+    crash();
+    // Opened and quit without a user prompt: the notice never went out.
+    const second = boot(branch);
+    await second.start();
+    await second.lifecycle.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, second.context);
+    delete (globalThis as any)[MANAGER_KEY];
+    booted = undefined;
+
+    const third = boot(branch);
+    await third.start();
+
+    expect((await third.prompt())?.content).toContain(`<task-id>${id}</task-id>`);
+  });
+
+  it("is not reported when it was resumed before the first prompt", async () => {
+    const branch: any[] = [];
+    const { id } = await startBackground(branch);
+    crash();
+    const second = boot(branch);
+    await second.start();
+
+    runUntilAborted(sessionFile);
+    await second.agent({ prompt: "Continue.", resume: id, run_in_background: true });
+
+    expect(await second.prompt()).toBeUndefined();
+  });
+
+  it("does not report a foreground agent the session shutdown stopped as a lost background agent", async () => {
+    const branch: any[] = [];
+    runUntilAborted(sessionFile);
+    const first = boot(branch);
+    void first.agent({ prompt: "Audit the parser.", run_in_background: false });
+    await vi.waitFor(() => expect(vi.mocked(runAgent)).toHaveBeenCalled());
+    await first.lifecycle.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, first.context);
+    delete (globalThis as any)[MANAGER_KEY];
+    booted = undefined;
+    // The shutdown's stop of the foreground run reached the session.
+    expect(records(branch).at(-1)).toMatchObject({ status: "stopped", stopReason: "session_end" });
+
+    const second = boot(branch);
+    await second.start();
+
+    expect(await second.prompt()).toBeUndefined();
   });
 
   it("writes no running record for a foreground agent", async () => {
@@ -367,7 +420,7 @@ describe("findLostAgentEntries", () => {
   const entry = (data: Record<string, unknown>) => ({
     type: "custom",
     customType: AGENT_RECORD_ENTRY_TYPE,
-    data: { type: "Explore", description: "d", startedAt: 0, ...data },
+    data: { type: "Explore", description: "d", startedAt: 0, background: true, ...data },
   });
 
   it("counts the latest entry of each id, and only a loss", () => {
@@ -378,13 +431,29 @@ describe("findLostAgentEntries", () => {
         entry({ id: "crashed", status: "running" }),
         entry({ id: "user-stop", status: "stopped" }),
         entry({ id: "shutdown", status: "stopped", stopReason: "session_end" }),
-        entry({ id: "told", status: "stopped", stopReason: "session_end", lostNoticeSent: true }),
+        entry({ id: "told", status: "stopped", stopReason: "session_end" }),
+        { type: "custom_message", customType: "subagent-notification", details: { id: "told" } },
+        entry({ id: "foreground", status: "stopped", stopReason: "session_end", background: undefined }),
         entry({ id: "live", status: "running" }),
       ],
       (id) => id === "live",
     );
 
     expect(lost.map((e) => e.id)).toEqual(["crashed", "shutdown"]);
+  });
+
+  it("reports an agent lost again after an earlier notice about it", () => {
+    const lost = findLostAgentEntries(
+      [
+        entry({ id: "a", status: "completed" }),
+        // Its completion notice, then a background resume the process lost.
+        { type: "custom_message", customType: "subagent-notification", details: { id: "a" } },
+        entry({ id: "a", status: "running" }),
+      ],
+      () => false,
+    );
+
+    expect(lost.map((e) => e.id)).toEqual(["a"]);
   });
 });
 

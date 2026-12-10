@@ -15,7 +15,7 @@
  * session file stores does not depend on the code that draws it.
  */
 
-import { latestEntriesById } from "../agent-record-entry.js";
+import { latestEntriesById, unnotifiedLatestEntries } from "../agent-record-entry.js";
 import type { WorkflowMeta } from "./meta.js";
 import type { WorkflowEntry, WorkflowRunStatus } from "./progress.js";
 import type { WorkflowTask } from "./task.js";
@@ -72,8 +72,6 @@ export interface WorkflowRunEntryData {
   journalPath?: string;
   /** `session_end`: killed by the session shutting down, not by the user. */
   stopReason?: "session_end";
-  /** The model was told this run was lost; a later session does not tell it again. */
-  lostNoticeSent?: boolean;
 }
 
 /** Snapshot a run for {@link WORKFLOW_RUN_ENTRY_TYPE}. */
@@ -105,16 +103,16 @@ export function latestWorkflowRunEntries(
 
 /**
  * Runs a previous session lost: the latest record says `running`, or `killed`
- * by the session ending, and the run is not live in this process. The same
- * rule as `findLostAgentEntries`; a user's kill is not a loss.
+ * by the session ending, the run is not live in this process, and no notice
+ * in the session after that record told the model. The same rule as
+ * `findLostAgentEntries`; a user's kill is not a loss.
  */
 export function findLostWorkflowRuns(
-  entries: readonly { type: string; customType?: string; data?: unknown }[],
+  entries: readonly { type: string; customType?: string; data?: unknown; details?: unknown }[],
   isLive: (runId: string) => boolean,
 ): WorkflowRunEntryData[] {
-  return latestWorkflowRunEntries(entries).filter(
+  return unnotifiedLatestEntries(entries, WORKFLOW_RUN_ENTRY_TYPE, isWorkflowRunEntryData, (data) => data.runId).filter(
     (data) =>
-      !data.lostNoticeSent &&
       (data.status === "running" || (data.status === "killed" && data.stopReason === "session_end")) &&
       !isLive(data.runId),
   );

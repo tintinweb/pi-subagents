@@ -97,12 +97,17 @@ function boot(branch: any[]) {
   activations.push(shutdown);
   const workflow = (params: Record<string, unknown>) => tools.get("SubagentWorkflow").execute("tc-wf", params, undefined, undefined, context);
   const start = () => lifecycle.get("session_start")?.({ type: "session_start", reason: "resume" }, context);
-  return { pi, bus, workflow, start, shutdown };
+  // A user prompt: what `before_agent_start` adds goes out with it and lands on
+  // the branch, as pi saves it at `message_end`.
+  const prompt = async () => {
+    const message = (await lifecycle.get("before_agent_start")?.({ type: "before_agent_start", prompt: "next" }, context))?.message;
+    if (message) branch.push({ type: "custom_message", ...message });
+    return message;
+  };
+  return { pi, bus, workflow, start, shutdown, prompt };
 }
 
 const runs = (branch: any[]) => branch.filter((e) => e.customType === WORKFLOW_RUN_ENTRY_TYPE).map((e) => e.data);
-const lostNotices = (pi: any) =>
-  pi.sendMessage.mock.calls.filter(([m]: any[]) => m.customType === "subagent-notification" && String(m.content).includes("previous session ended"));
 
 /** Start the run in a first activation, wait until `agents` of its agents were called. */
 async function startRun(branch: any[], agents: number) {
@@ -135,15 +140,15 @@ describe("a workflow run the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const notices = lostNotices(second.pi);
-    expect(notices).toHaveLength(1);
-    const [message, options] = notices[0];
-    expect(options).toEqual({ deliverAs: "nextTurn" });
+    const message = await second.prompt();
+    expect(message).toBeDefined();
     expect(message.content).toContain(`<task-id>${runId}</task-id>`);
     expect(message.content).toContain(`Background workflow "audit" (run ${runId}) didn't finish before the previous session ended`);
     expect(message.content).toContain("call SubagentWorkflow with `resumeFromRunId` set to its run id");
     expect(message.details.resultPreview.split("\n")[0]).toBe("lost when the previous session ended — resume with resumeFromRunId");
-    expect(runs(branch).at(-1)).toMatchObject({ runId, status: "killed", stopReason: "session_end", lostNoticeSent: true });
+    // Not repeated once in the session, and no marker entry: the notice is the record.
+    expect(await second.prompt()).toBeUndefined();
+    expect(runs(branch).at(-1)).toMatchObject({ runId, status: "running" });
 
     agentsSettle(2);
     const resumed = textOf(await second.workflow({ resumeFromRunId: runId }));
@@ -158,7 +163,7 @@ describe("a workflow run the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    const [message] = lostNotices(second.pi)[0];
+    const message = await second.prompt();
     expect(message.content).toContain("Nothing of it can be replayed");
     expect(message.content).not.toContain("resumeFromRunId");
     // A resume still runs: the tool says plainly that every agent runs live.
@@ -176,7 +181,7 @@ describe("a workflow run the previous session lost", () => {
     const second = boot(branch);
     await second.start();
 
-    expect(lostNotices(second.pi)).toHaveLength(1);
+    expect((await second.prompt())?.content).toContain(`<task-id>${runId}</task-id>`);
   });
 
   it("tells RPC listeners the session ended it, and answers workflow_get from its saved record", async () => {
@@ -203,12 +208,29 @@ describe("a workflow run the previous session lost", () => {
     agentsSettle(1);
     const branch: any[] = [];
     await startRun(branch, 2);
-    await boot(branch).start();
+    const second = boot(branch);
+    await second.start();
+    expect(await second.prompt()).toBeDefined();
 
     const third = boot(branch);
     await third.start();
 
-    expect(lostNotices(third.pi)).toHaveLength(0);
+    expect(await third.prompt()).toBeUndefined();
+  });
+
+  it("is reported again when the session ended before the notice reached the model", async () => {
+    agentsSettle(1);
+    const branch: any[] = [];
+    const { runId } = await startRun(branch, 2);
+    // Opened and quit without a user prompt: the notice never went out.
+    const second = boot(branch);
+    await second.start();
+    await second.shutdown();
+
+    const third = boot(branch);
+    await third.start();
+
+    expect((await third.prompt())?.content).toContain(`<task-id>${runId}</task-id>`);
   });
 });
 
@@ -228,14 +250,13 @@ describe("a lost workflow run while workflows are off", () => {
     workflowsEnabled(false);
     const off = boot(branch);
     await off.start();
-    expect(lostNotices(off.pi)).toHaveLength(0);
+    expect(await off.prompt()).toBeUndefined();
     expect(runs(branch).at(-1)).toMatchObject({ runId, status: "running" });
 
     workflowsEnabled(true);
     const on = boot(branch);
     await on.start();
-    expect(lostNotices(on.pi)).toHaveLength(1);
-    expect(lostNotices(on.pi)[0][0].content).toContain(`<task-id>${runId}</task-id>`);
+    expect((await on.prompt())?.content).toContain(`<task-id>${runId}</task-id>`);
   });
 });
 
@@ -254,7 +275,8 @@ describe("findLostWorkflowRuns", () => {
         entry({ runId: "crashed", status: "running" }),
         entry({ runId: "user-kill", status: "killed" }),
         entry({ runId: "shutdown", status: "killed", stopReason: "session_end" }),
-        entry({ runId: "told", status: "killed", stopReason: "session_end", lostNoticeSent: true }),
+        entry({ runId: "told", status: "killed", stopReason: "session_end" }),
+        { type: "custom_message", customType: "subagent-notification", details: { id: "other", others: [{ id: "told" }] } },
         entry({ runId: "live", status: "running" }),
       ],
       (runId) => runId === "live",

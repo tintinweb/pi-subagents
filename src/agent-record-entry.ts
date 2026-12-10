@@ -54,8 +54,11 @@ export interface AgentRecordEntryData {
   worktreeLost?: boolean;
   /** `session_end`: stopped by the session shutting down, not by the user. */
   stopReason?: AgentRecord["stopReason"];
-  /** The model was told this agent was lost; a later session does not tell it again. */
-  lostNoticeSent?: boolean;
+  /**
+   * Set when it ran in the background. Only a background agent can be lost: a
+   * foreground one ends with the parent's own tool call, which the parent sees.
+   */
+  background?: true;
 }
 
 /**
@@ -88,6 +91,7 @@ export function agentRecordEntryData(record: AgentRecord): AgentRecordEntryData 
     alias: record.alias,
     worktreeLost: worktreeLost(record) || undefined,
     stopReason: record.stopReason,
+    background: record.isBackground || undefined,
   };
 }
 
@@ -128,7 +132,10 @@ export function findAgentRecordEntry(ctx: ExtensionContext, id: string, matchHan
 }
 
 /** The fields of a session entry these readers look at. */
-type SessionEntryLike = { type: string; customType?: string; data?: unknown };
+type SessionEntryLike = { type: string; customType?: string; data?: unknown; details?: unknown };
+
+/** `customType` of the notification messages this extension sends the model, the lost-work notice included. */
+export const NOTIFICATION_MESSAGE_TYPE = "subagent-notification";
 
 /**
  * The latest saved record of each agent on the branch, oldest agent first. A
@@ -158,21 +165,59 @@ export function latestEntriesById<T>(
   return [...latest.values()];
 }
 
+/** The ids a notification message names: its own and, for a combined one, each of `others`. */
+function notifiedIds(details: unknown): string[] {
+  if (typeof details !== "object" || details === null) return [];
+  const { id, others } = details as { id?: unknown; others?: unknown };
+  const ids = typeof id === "string" ? [id] : [];
+  if (Array.isArray(others)) {
+    for (const other of others) if (typeof other?.id === "string") ids.push(other.id);
+  }
+  return ids;
+}
+
 /**
- * Agents a previous session lost: the latest entry of each id on the branch
- * says it was still `running` (the process died before it settled, or its
- * shutdown stop never landed), or `stopped` by the session ending. A user's
- * stop is not a loss, and an agent live in this process is not lost. One the
- * model was already told about (`lostNoticeSent`) is left out, so reopening a
- * session does not repeat the notice. Oldest first.
+ * The latest entry of `customType` for each key, like {@link latestEntriesById},
+ * leaving out each key a notification message on the branch names after that
+ * entry. The notice is the record that the model was told: it is in the session
+ * only once it went out with a turn, so a notice pi dropped with the session
+ * leaves its key reported again. Shared with the workflow run records.
+ */
+export function unnotifiedLatestEntries<T>(
+  entries: readonly SessionEntryLike[],
+  customType: string,
+  isData: (data: unknown) => data is T,
+  keyOf: (data: T) => string,
+): T[] {
+  const latest = new Map<string, { data: T; notified: boolean }>();
+  for (const entry of entries) {
+    if (entry.type === "custom" && entry.customType === customType && isData(entry.data)) {
+      latest.set(keyOf(entry.data), { data: entry.data, notified: false });
+    } else if (entry.type === "custom_message" && entry.customType === NOTIFICATION_MESSAGE_TYPE) {
+      for (const id of notifiedIds(entry.details)) {
+        const known = latest.get(id);
+        if (known) known.notified = true;
+      }
+    }
+  }
+  return [...latest.values()].filter((known) => !known.notified).map((known) => known.data);
+}
+
+/**
+ * Background agents a previous session lost: the latest entry of each id on
+ * the branch says it was still `running` (the process died before it settled,
+ * or its shutdown stop never landed), or `stopped` by the session ending. A
+ * user's stop is not a loss, and an agent live in this process is not lost. One
+ * whose loss the model was already told about, by a notice in the session after
+ * that entry, is left out. Oldest first.
  */
 export function findLostAgentEntries(
   entries: readonly SessionEntryLike[],
   isLive: (id: string) => boolean,
 ): AgentRecordEntryData[] {
-  return latestAgentRecordEntries(entries).filter(
+  return unnotifiedLatestEntries(entries, AGENT_RECORD_ENTRY_TYPE, isAgentRecordEntryData, (data) => data.id).filter(
     (data) =>
-      !data.lostNoticeSent &&
+      data.background === true &&
       (data.status === "running" || (data.status === "stopped" && data.stopReason === "session_end")) &&
       !isLive(data.id),
   );

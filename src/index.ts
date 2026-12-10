@@ -13,13 +13,13 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, type BeforeAgentStartEventResult, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, matchesKey, type ScrollViewScrollbar, type SettingItem, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
-import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, reopenTarget } from "./agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, NOTIFICATION_MESSAGE_TYPE, reopenTarget } from "./agent-record-entry.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { formatAgentTypeList, getAgentConfig, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, getToolDescriptionMode, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent, setToolDescriptionMode } from "./agent-types.js";
 import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
@@ -738,21 +738,22 @@ export default function (pi: ExtensionAPI) {
   };
 
   /**
-   * Tell the model about the background agents and workflow runs the previous
-   * session lost, as Claude Code does when a session is resumed: one `stopped`
-   * task notification each, or one summary per kind above
-   * {@link LOST_AGENT_NOTICE_LIMIT}, all in one message. Delivered with the
-   * next user turn rather than waking the session, and marked as sent so
-   * reopening the session again stays quiet. Nothing is resumed here: the
-   * notice says how, and the model decides.
+   * The notice telling the model about the background agents and workflow runs
+   * the previous session lost, as Claude Code does when a session is resumed:
+   * one `stopped` task notification each, or one summary per kind above
+   * {@link LOST_AGENT_NOTICE_LIMIT}, all in one message. `before_agent_start`
+   * sends it with the next user turn rather than waking the session. Once in
+   * the session, the notice itself is what keeps a later session quiet
+   * (`unnotifiedLatestEntries`). Nothing is resumed here: the notice says how,
+   * and the model decides.
    */
-  const reportLostWork = (ctx: ExtensionContext): void => {
+  const lostWorkNotice = (ctx: ExtensionContext): BeforeAgentStartEventResult | undefined => {
     const branch = ctx.sessionManager.getBranch();
     const lostAgents = findLostAgentEntries(branch, (id) => manager.getRecord(id) !== undefined);
     // With workflows off there is no SubagentWorkflow to resume with. The runs
-    // stay unmarked, so they are reported once workflows are back on.
+    // get no notice, so they are reported once workflows are back on.
     const lostRuns = isWorkflowsEnabled() ? findLostWorkflowRuns(branch, (runId) => workflowTasks.has(runId)) : [];
-    if (lostAgents.length === 0 && lostRuns.length === 0) return;
+    if (lostAgents.length === 0 && lostRuns.length === 0) return undefined;
     const stopped = getStatusLabel("stopped");
     const lostDetails = (id: string, description: string, headline: string, text: string, outputFile?: string): NotificationDetails => ({
       id,
@@ -798,8 +799,6 @@ export default function (pi: ExtensionAPI) {
           `</task-notification>`,
         ].filter(Boolean).join("\n"),
         details: lostDetails(entry.id, entry.description, headline, `${summary}. ${note}`, outputFile),
-        markSent: () =>
-          pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, { ...entry, status: "stopped", stopReason: "session_end", lostNoticeSent: true }),
       };
     });
 
@@ -828,8 +827,6 @@ export default function (pi: ExtensionAPI) {
           `</task-notification>`,
         ].join("\n"),
         details: lostDetails(entry.runId, `Workflow ${entry.name}`, headline, `${summary}. ${note}`),
-        markSent: () =>
-          pi.appendEntry<WorkflowRunEntryData>(WORKFLOW_RUN_ENTRY_TYPE, { ...entry, status: "killed", stopReason: "session_end", lostNoticeSent: true }),
       };
     });
 
@@ -852,15 +849,20 @@ export default function (pi: ExtensionAPI) {
       block(agents, "agents", "To resume one, call the Agent tool with `resume` set to its id."),
       block(runs, "workflows", "To resume one, call SubagentWorkflow with `resumeFromRunId` set to its run id and the same args, if it had any."),
     ].filter(Boolean).join("\n\n");
+    // `others` names every further id, so the notice in the session accounts
+    // for all of them, the summary above the cap included.
     const [first, ...others] = [...agents, ...runs].map((item) => item.details);
-    try {
-      pi.sendMessage<NotificationDetails>(
-        { customType: "subagent-notification", content, display: true, details: { ...first, ...(others.length > 0 && { others }) } },
-        { deliverAs: "nextTurn" },
-      );
-      for (const item of [...agents, ...runs]) item.markSent();
-    } catch { /* stale `pi` after a session replacement */ }
+    const details: NotificationDetails = { ...first, ...(others.length > 0 && { others }) };
+    return { message: { customType: NOTIFICATION_MESSAGE_TYPE, content, display: true, details } };
   };
+
+  // Built at each user prompt, not at session_start: a notice waiting in pi's
+  // queue would outlive a reload (pi keeps the queue, and the new activation
+  // would queue a second one) yet be dropped by a quit. Once it is in the
+  // session the next prompt finds nothing left to report. By then the workflow
+  // collision check, which can turn workflows off, has run, and an agent
+  // resumed in the meantime is live and left out.
+  pi.on("before_agent_start", (_event, ctx) => lostWorkNotice(ctx));
 
   const registryEntry = {
     waitForAll: () => manager.waitForAll(),
@@ -1017,9 +1019,6 @@ export default function (pi: ExtensionAPI) {
     // extension factory has run, so this is the earliest point the real value
     // exists. Detached inside — a workflow must not hold up session startup.
     resolveWorkflowCollisions(ctx);
-    // After the collision check, which can turn workflows off for the session:
-    // the notice must not point the model at a tool it does not have.
-    reportLostWork(ctx);
     runWorkflowFlag(ctx);
   });
 
