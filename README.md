@@ -270,7 +270,7 @@ Two things to weigh against `direct`: the clone re-sends the whole conversation,
 
 **Named agents.** The `Agent` tool takes an optional `name`, so the orchestrator can call one `auth-audit` instead of leaving you to tell `@explore-2` from `@explore-3`. A name is *additive*: the type-derived handle is still assigned, so `@explore` keeps reaching that agent rather than starting a second one beside it. Both names share one namespace — an alias can never shadow a live handle or the reverse — and the popup shows one row per agent, under its alias, with the type moved into the description. `steer_subagent` and `get_subagent_result` accept a handle too, so you and the model address agents the same way.
 
-**Resuming much later.** Because subagent sessions are persisted by default ([`rememberAgents`](#persistent-settings)), a handle keeps working after the agent's in-memory record is evicted: `@explore anything else?` reopens the conversation from disk. Only the *definition* is re-resolved, so a continuation runs under the agent type's current prompt and tools, not the ones the first run used. The model and thinking level are the ones the session recorded; if that model can no longer be used, pi falls back to its default and warns. If the type has since been deleted or disabled, the resume is refused rather than falling back to another agent — re-enable it and the handle works again. Names from an evicted agent stay reserved, so a later Explore becomes `explore-2` rather than shadowing something you can still reach; the 100 most recent are kept, and all of them are forgotten on `/new` and session switch. A resumed agent takes those names back, so `@explore` keeps meaning the same conversation. An agent whose session was only ever in memory leaves nothing to reopen, and the mention starts a fresh one instead; if the session file has since been deleted, the mention says so and frees the handle rather than silently sending your message to a new agent.
+**Resuming much later.** Because subagent sessions are persisted by default ([`rememberAgents`](#persistent-settings)), a handle keeps working after the agent's in-memory record is evicted: `@explore anything else?` reopens the conversation from disk, under the agent's own id. It also survives `/reload`, a restart and reopening the session, since session start rebuilds the names from the session's saved records. Only the *definition* is re-resolved, so a continuation runs under the agent type's current prompt and tools, not the ones the first run used. The model and thinking level are the ones the session recorded; if that model can no longer be used, pi falls back to its default and warns. If the type has since been deleted or disabled, the resume is refused rather than falling back to another agent — re-enable it and the handle works again. Names from an evicted agent stay reserved, so a later Explore becomes `explore-2` rather than shadowing something you can still reach; the 100 most recent are kept. `/new` starts with none, and switching sessions brings back the names of the session you switch to. A resumed agent takes those names back, so `@explore` keeps meaning the same conversation. An agent whose session was only ever in memory leaves nothing to reopen, and the mention starts a fresh one instead; if the session file has since been deleted, the mention says so and frees the handle rather than silently sending your message to a new agent.
 
 The grammar mirrors Claude Code's, and is deliberately narrow so nothing gets swallowed by accident:
 
@@ -546,7 +546,7 @@ Launch a sub-agent.
 | `thinking` | string | no | Thinking level: off, minimal, low, medium, high, xhigh, max (availability depends on pi version and model) |
 | `max_turns` | number | no | Max agentic turns. Omit for unlimited (default) |
 | `run_in_background` | boolean | no | Defaults to `true`; `false` blocks and returns the result inline, until [`ctrl+b`](#sending-a-foreground-agent-to-the-background) hands it to the background |
-| `resume` | string | no | Agent ID to resume a previous session. The resumed run gets a fresh `max_turns` budget. The agent keeps its own type, model and thinking level; only `prompt`, `max_turns` and `run_in_background` apply. Works after the agent's record is evicted (about ten minutes after it finishes) or lost to a reload: the agent is reopened from its saved session under the same id, with its type's current prompt and tools, on the model and thinking level that session recorded, and never in a new worktree. If that model can no longer be used, pi falls back to its default model and warns. Refused, with the reason, when the session was never saved, its file is gone, or it ran in a worktree that held changes (the worktree was removed when the agent finished, and its changes are on the branch named in the result) |
+| `resume` | string | no | Agent ID to resume a previous session. The resumed run gets a fresh `max_turns` budget. The agent keeps its own type, model and thinking level; only `prompt`, `max_turns` and `run_in_background` apply. Works after the agent's record is evicted (about ten minutes after it finishes) or lost to a reload, and for a background agent that was still running when pi crashed, quit, reloaded or switched sessions; the next session reports such an agent to the model once, with the next message you send, and nothing restarts on its own. In each case the agent is reopened from its saved session under the same id, with its type's current prompt and tools, on the model and thinking level that session recorded, and never in a new worktree. If that model can no longer be used, pi falls back to its default model and warns. Refused, with the reason, when the session was never saved, its file is gone, or it ran in a worktree that held changes (the worktree was removed when the agent finished, and its changes are on the branch named in the result) |
 | `isolated` | boolean | no | No extension/MCP tools |
 | `isolation` | `"off"` \| `"worktree"` | no | `worktree` runs in an isolated git worktree; `off` (the default) does not. Absent from the schema entirely when `worktreeIsolation: false` |
 | `inherit_context` | boolean | no | Fork parent conversation into agent |
@@ -959,6 +959,8 @@ Every agent-lifecycle event (`created`, `started`, `completed`, `failed`, `steer
 | `result`, `error` | When the run produced them |
 | `structuredJson` | The validated `StructuredOutput` report as JSON text. Only when the spawn passed a schema (`options.structuredOutput`) and the agent produced a valid report. Use it instead of parsing `result`, which is prose and can have extra text appended, such as the worktree branch note |
 | `sessionFile` | The agent's pi session file. Only when the session is saved to disk |
+| `stopReason` | `session_end` on a `stopped` agent that the session shutting down stopped, not the user or a caller |
+| `saved` | `true` when `subagents:rpc:get` answered from the session's saved record, because the agent is no longer in memory. `toolUses` then reads `0`, and `tokens` and `usage` are absent: they are not saved |
 | `tokens` | Display total, `{ input, output, total }` — see the note below. Absent when nothing was produced |
 | `usage` | The run's spend as a pi `Usage`: token counts including `cacheRead`, plus `cost.total` in USD. Includes the spend of every agent below this one. Absent when nothing was spent |
 | `ownUsage` | Same shape as `usage`, for this agent's own spend only. Absent when this agent spent nothing |
@@ -984,6 +986,8 @@ An agent's `tokens` and `usage` include the spend of every agent below it, so ad
 | `toolCallId` | Tool-started runs only; absent on `--subagents-workflow-file` |
 | `completedAt` | Once the run settles |
 | `error`, `failures` | When the run failed |
+| `stopReason` | `session_end` on a `killed` run that the session shutting down stopped, not the user |
+| `saved` | `true` when `subagents:rpc:workflow_get` answered from the session's saved run record, because the run is no longer in memory. Its counts then read `0`, and `agents` and `logs` are empty |
 | `args` | `subagents:workflow_started` only, when the call passed `args` |
 | `result` | `subagents:workflow_settled` only, when the run completed and the script returned a value |
 
@@ -1275,7 +1279,7 @@ src/
   completion-outbox.ts # Deliver completion notifications at the parent's next boundary, coalesced
   group-join.ts       # `group` join mode: one notification per turn's batch, with timeout
   status-note.ts      # Honest status note + salvaged partial output for non-normal outcomes
-  agent-record-entry.ts # The `subagents:record` session entry a finished agent leaves; get_subagent_result's fallback, and what resume reopens an evicted agent from
+  agent-record-entry.ts # The `subagents:record` session entry a top-level agent leaves; get_subagent_result's fallback, what resume and `@handle` reopen from, and what the lost-agent notice reads
   usage.ts            # Token usage shapes, accumulators, session-stats readers
   subagent-info.ts    # `SubagentInfo`: the agent fields every lifecycle event carries
 
@@ -1310,6 +1314,7 @@ src/
     agent-detail.ts   # A child's transcript folded into the inspector's Prompt/Activity/Outcome (pure)
     host.ts           # WorkflowHost adapter over AgentManager
     task.ts           # local_workflow task record and batched progress updates
+    entry.ts          # Session entries a workflow leaves: the flag run's card, and the run record resumeFromRunId and the lost-run notice read
     tool-description.ts # Model-facing description carrying the orchestration patterns
   ui/
     agent-widget.ts       # Persistent widget: spinners, activity, status icons, theming

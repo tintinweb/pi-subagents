@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowEntry } from "../src/workflow/progress.js";
 import { createWorkflowTask, type WorkflowTask } from "../src/workflow/task.js";
-import { toWorkflowDetail, toWorkflowInfo } from "../src/workflow-info.js";
+import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo } from "../src/workflow-info.js";
 
 function task(over: Partial<WorkflowTask> = {}): WorkflowTask {
   return Object.assign(
@@ -46,12 +46,13 @@ describe("toWorkflowInfo", () => {
       phaseLabel: "Scan (1/2)",
       error: "boom",
       failures: ["a1 failed"],
+      stopReason: "session_end",
       workflowProgress: progress,
     }), 9999);
 
     expect(Object.keys(info).sort()).toEqual([
       "agentCount", "completedAt", "description", "doneCount", "durationMs", "error", "failedCount",
-      "failures", "id", "name", "phaseLabel", "startedAt", "status", "toolCallId", "totalTokens",
+      "failures", "id", "name", "phaseLabel", "startedAt", "status", "stopReason", "toolCallId", "totalTokens",
       "totalToolCalls",
     ]);
     expect(info).toMatchObject({
@@ -147,5 +148,24 @@ describe("toWorkflowDetail", () => {
     expect(info).not.toHaveProperty("result");
     expect(info).not.toHaveProperty("args");
     expect(info).not.toHaveProperty("logs");
+  });
+});
+
+describe("savedWorkflowDetail", () => {
+  it("reads a lost running record as killed by the session ending, with no counts", () => {
+    const detail = savedWorkflowDetail({ runId: "wf_1", name: "audit", status: "running", startTime: 1000, journalPath: "/j" });
+
+    expect(detail).toEqual({
+      id: "wf_1", name: "audit", status: "killed", startedAt: 1000, durationMs: 0,
+      agentCount: 0, doneCount: 0, failedCount: 0, totalTokens: 0, totalToolCalls: 0, phaseLabel: "",
+      stopReason: "session_end", saved: true, version: 0, agents: [], logs: [],
+    });
+  });
+
+  it("keeps a settled record's status and times", () => {
+    const detail = savedWorkflowDetail({ runId: "wf_1", name: "audit", status: "completed", startTime: 1000, endTime: 4000 });
+
+    expect(detail).toMatchObject({ status: "completed", completedAt: 4000, durationMs: 3000, saved: true });
+    expect("stopReason" in detail).toBe(false);
   });
 });

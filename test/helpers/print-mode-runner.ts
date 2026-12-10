@@ -63,6 +63,7 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   DefaultResourceLoader,
+  type EventBus,
   getAgentDir,
   type InlineExtension,
   SessionManager,
@@ -145,6 +146,14 @@ export interface RunPrintModeOptions {
   defaultTools?: string[];
   /** Extension CLI flags, as `pi --name=value` sets them, e.g. `subagents-workflow-file`. */
   flags?: Record<string, string>;
+  /**
+   * The parent's session manager. Default: in memory. Pass a file-backed one,
+   * such as `SessionManager.open(file)`, to reopen a session an earlier run
+   * left on disk.
+   */
+  sessionManager?: SessionManager;
+  /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
+  eventBus?: EventBus;
   /** Called once after the real parent session is created and extensions are bound. */
   onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
   /**
@@ -366,6 +375,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     agentDir,
     additionalExtensionPaths: [EXTENSION_PATH, ...(options.extensionPaths ?? [])],
     extensionFactories: options.extensionFactories,
+    eventBus: options.eventBus,
     systemPromptOverride: () => options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     appendSystemPromptOverride: () => [],
     noPromptTemplates: true,
@@ -390,7 +400,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     modelRegistry: modelRegistry as any,
     modelRuntime: modelRuntime as any,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     // Live: real settings so an omitted model resolves to your local default
     // (settingsManager.getDefaultModel) and retries/compaction match your config.
     // Faux: in-memory, deterministic, no disk.
