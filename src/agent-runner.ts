@@ -25,6 +25,7 @@ import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
 import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
+import { announceChild } from "./child-lifecycle.js";
 import { buildParentContext, extractText } from "./context.js";
 import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
@@ -1387,14 +1388,25 @@ export async function runAgent(
   // (e.g. loading credentials, setting up state). Tool gating already happened
   // at session construction via the `tools:` allowlist above — no separate
   // post-bind filter is needed. All ExtensionBindings fields are optional.
-  await session.bindExtensions({
-    onError: (err) => {
-      options.onToolActivity?.({
-        type: "end",
-        toolName: `extension-error:${err.extensionPath}`,
-      });
-    },
-  });
+  // Announced first, synchronously: a permission extension must register this child
+  // before its own instance loads inside bindExtensions (#332).
+  const announcer = announceChild(options.pi, session, ctx.sessionManager?.getSessionId?.());
+  announcer.created();
+  try {
+    await session.bindExtensions({
+      onError: (err) => {
+        options.onToolActivity?.({
+          type: "end",
+          toolName: `extension-error:${err.extensionPath}`,
+        });
+      },
+    });
+  } catch (err) {
+    // A child that never bound is never reachable again, so close what was announced.
+    announcer.disposed();
+    throw err;
+  }
+  announcer.bound();
 
   // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
   // the ACTIVE set still needs managing: pi activates only its four default

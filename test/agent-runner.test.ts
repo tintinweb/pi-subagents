@@ -255,6 +255,39 @@ describe("agent-runner final output capture", () => {
     expect(result.responseText).toBe("LOCKED");
   });
 
+  it("announces the child before bindExtensions and as bound after (#332)", async () => {
+    const { session } = createSession("ANNOUNCED");
+    (session as any).sessionId = "child-1";
+    const order: string[] = [];
+    const evPi = { events: { emit: vi.fn((c: string) => { order.push(c); }) } } as any;
+    session.bindExtensions.mockImplementation(async () => { order.push("bindExtensions"); });
+    createAgentSession.mockResolvedValue({ session });
+    const c = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "root-1" } };
+
+    await runAgent(c, "Explore", "go", { pi: evPi });
+
+    expect(order.filter((e) => e === "bindExtensions" || e.startsWith("subagents:child:"))).toEqual([
+      "subagents:child:session-created",
+      "bindExtensions",
+      "subagents:child:bound",
+    ]);
+    expect(evPi.events.emit).toHaveBeenCalledWith("subagents:child:session-created", { sessionId: "child-1", parentSessionId: "root-1" });
+  });
+
+  it("closes the announcement and skips bound when bindExtensions throws (#332)", async () => {
+    const { session } = createSession("X");
+    (session as any).sessionId = "child-1";
+    (session as any).dispose = vi.fn();
+    const evPi = { events: { emit: vi.fn() } } as any;
+    session.bindExtensions.mockRejectedValue(new Error("bind failed"));
+    createAgentSession.mockResolvedValue({ session });
+
+    await expect(runAgent(ctx, "Explore", "go", { pi: evPi })).rejects.toThrow("bind failed");
+
+    const channels = evPi.events.emit.mock.calls.map((c: any[]) => c[0]);
+    expect(channels).toEqual(["subagents:child:session-created", "subagents:child:disposed"]);
+  });
+
   it("binds extensions before prompting", async () => {
     const { session } = createSession("BOUND");
     createAgentSession.mockResolvedValue({ session });
