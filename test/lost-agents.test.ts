@@ -387,6 +387,59 @@ describe("a background agent the previous session lost", () => {
     expect(await second.prompt()).toBeUndefined();
   });
 
+  it("is reported when its earlier completion notice reached the session after a background resume", async () => {
+    const branch: any[] = [];
+    settleWith("FIRST ANSWER", sessionFile);
+    const first = boot(branch);
+    // pi saves a delivered notice in the session.
+    first.pi.sendMessage.mockImplementation((message: any) => branch.push({ type: "custom_message", ...message }));
+    const res = await first.agent({ prompt: "Audit the parser.", run_in_background: true });
+    const id = (res as any).details.agentId as string;
+    await vi.waitFor(() => expect(records(branch).at(-1)).toMatchObject({ id, status: "completed" }));
+    // Resumed in the background while its completion notice is still held.
+    vi.mocked(resumeAgent).mockImplementation((_session, _prompt, options: any) =>
+      new Promise((resolve) => {
+        options.signal?.addEventListener("abort", () => resolve({ text: "", aborted: true, steered: false }));
+      }),
+    );
+    await first.agent({ prompt: "Continue.", resume: id, run_in_background: true });
+    expect(records(branch).at(-1)).toMatchObject({ id, status: "running" });
+    await vi.waitFor(() => expect(branch.at(-1)).toMatchObject({ type: "custom_message", details: { id } }));
+    crash();
+
+    const second = boot(branch);
+    await second.start();
+
+    expect((await second.prompt())?.content).toContain(`<task-id>${id}</task-id>`);
+  });
+
+  it("does not report a background agent's foreground resume the session shutdown stopped", async () => {
+    const branch: any[] = [];
+    settleWith("FIRST ANSWER", sessionFile);
+    const first = boot(branch);
+    const res = await first.agent({ prompt: "Audit the parser.", run_in_background: true });
+    const id = (res as any).details.agentId as string;
+    await vi.waitFor(() => expect(records(branch).at(-1)).toMatchObject({ id, status: "completed" }));
+    vi.mocked(resumeAgent).mockImplementation((_session, _prompt, options: any) =>
+      new Promise((resolve) => {
+        options.signal?.addEventListener("abort", () => resolve({ text: "", aborted: true, steered: false }));
+      }),
+    );
+    const resumed = first.agent({ prompt: "Continue.", resume: id, run_in_background: false });
+    await vi.waitFor(() => expect(vi.mocked(resumeAgent)).toHaveBeenCalled());
+    await first.lifecycle.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, first.context);
+    await resumed;
+    delete (globalThis as any)[MANAGER_KEY];
+    booted = undefined;
+    // The shutdown's stop of the foreground resume reached the session.
+    expect(records(branch).at(-1)).toMatchObject({ id, status: "stopped", stopReason: "session_end" });
+
+    const second = boot(branch);
+    await second.start();
+
+    expect(await second.prompt()).toBeUndefined();
+  });
+
   it("does not report a foreground agent the session shutdown stopped as a lost background agent", async () => {
     const branch: any[] = [];
     runUntilAborted(sessionFile);
@@ -432,7 +485,7 @@ describe("findLostAgentEntries", () => {
         entry({ id: "user-stop", status: "stopped" }),
         entry({ id: "shutdown", status: "stopped", stopReason: "session_end" }),
         entry({ id: "told", status: "stopped", stopReason: "session_end" }),
-        { type: "custom_message", customType: "subagent-notification", details: { id: "told" } },
+        { type: "custom_message", customType: "subagent-notification", details: { id: "told", lostWork: true } },
         entry({ id: "foreground", status: "stopped", stopReason: "session_end", background: undefined }),
         entry({ id: "live", status: "running" }),
       ],
@@ -445,9 +498,9 @@ describe("findLostAgentEntries", () => {
   it("reports an agent lost again after an earlier notice about it", () => {
     const lost = findLostAgentEntries(
       [
-        entry({ id: "a", status: "completed" }),
-        // Its completion notice, then a background resume the process lost.
-        { type: "custom_message", customType: "subagent-notification", details: { id: "a" } },
+        entry({ id: "a", status: "running" }),
+        // The model was told; then a background resume the process lost too.
+        { type: "custom_message", customType: "subagent-notification", details: { id: "a", lostWork: true } },
         entry({ id: "a", status: "running" }),
       ],
       () => false,

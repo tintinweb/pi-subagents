@@ -1376,7 +1376,11 @@ export class AgentManager {
       return record;
     }
 
-    // Foreground resume: run inline and return the settled record.
+    // Foreground resume: run inline and return the settled record. It runs in
+    // the foreground whatever the earlier run did, so its saved record does not
+    // read as a background agent's (a lost one would be reported). A ctrl+b
+    // hand-off sets it back in sendToBackground. No pool count reads it here.
+    record.isBackground = false;
     record.status = "running";
     record.startedAt = Date.now();
     record.completedAt = undefined;

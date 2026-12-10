@@ -767,6 +767,7 @@ export default function (pi: ExtensionAPI) {
       // The row's collapsed preview is its first line, cut at 80 characters, so
       // that line says what the user needs at a glance: can it be resumed.
       resultPreview: `${headline}\n${text}`,
+      lostWork: true,
     });
 
     const agents = lostAgents.map((entry) => {

@@ -165,10 +165,15 @@ export function latestEntriesById<T>(
   return [...latest.values()];
 }
 
-/** The ids a notification message names: its own and, for a combined one, each of `others`. */
-function notifiedIds(details: unknown): string[] {
+/**
+ * The ids a lost-work notice names: its own and, for a combined one, each of
+ * `others`. Other notifications name none: a completion notice saved after a
+ * later resume began is not about that run.
+ */
+function lostWorkIds(details: unknown): string[] {
   if (typeof details !== "object" || details === null) return [];
-  const { id, others } = details as { id?: unknown; others?: unknown };
+  const { id, others, lostWork } = details as { id?: unknown; others?: unknown; lostWork?: unknown };
+  if (lostWork !== true) return [];
   const ids = typeof id === "string" ? [id] : [];
   if (Array.isArray(others)) {
     for (const other of others) if (typeof other?.id === "string") ids.push(other.id);
@@ -178,7 +183,7 @@ function notifiedIds(details: unknown): string[] {
 
 /**
  * The latest entry of `customType` for each key, like {@link latestEntriesById},
- * leaving out each key a notification message on the branch names after that
+ * leaving out each key a lost-work notice on the branch names after that
  * entry. The notice is the record that the model was told: it is in the session
  * only once it went out with a turn, so a notice pi dropped with the session
  * leaves its key reported again. Shared with the workflow run records.
@@ -194,7 +199,7 @@ export function unnotifiedLatestEntries<T>(
     if (entry.type === "custom" && entry.customType === customType && isData(entry.data)) {
       latest.set(keyOf(entry.data), { data: entry.data, notified: false });
     } else if (entry.type === "custom_message" && entry.customType === NOTIFICATION_MESSAGE_TYPE) {
-      for (const id of notifiedIds(entry.details)) {
+      for (const id of lostWorkIds(entry.details)) {
         const known = latest.get(id);
         if (known) known.notified = true;
       }

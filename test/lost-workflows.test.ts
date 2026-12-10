@@ -276,7 +276,7 @@ describe("findLostWorkflowRuns", () => {
         entry({ runId: "user-kill", status: "killed" }),
         entry({ runId: "shutdown", status: "killed", stopReason: "session_end" }),
         entry({ runId: "told", status: "killed", stopReason: "session_end" }),
-        { type: "custom_message", customType: "subagent-notification", details: { id: "other", others: [{ id: "told" }] } },
+        { type: "custom_message", customType: "subagent-notification", details: { id: "other", others: [{ id: "told" }], lostWork: true } },
         entry({ runId: "live", status: "running" }),
       ],
       (runId) => runId === "live",

@@ -384,6 +384,11 @@ export interface NotificationDetails {
   outputFile?: string;
   error?: string;
   resultPreview: string;
+  /**
+   * Set on the notice about work a previous session lost. Saved in the session,
+   * it is what keeps a later session from reporting the same loss again.
+   */
+  lostWork?: true;
   /** Additional agents in a group notification. */
   others?: NotificationDetails[];
 }
