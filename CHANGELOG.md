@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.
+
 ### Added
 - **The model is told about background agents and workflow runs the previous session lost.** If pi crashes, quits, reloads or switches sessions while a top-level background agent or a `SubagentWorkflow` run is going, the next session reports each one once, with your next message. The notice says how to continue it, with `Agent({ resume })` or `resumeFromRunId`, and points at the agent's transcript while it is still on disk. Nothing restarts on its own. An agent stopped by the session ending also no longer reads as "STOPPED BY THE USER". Extensions should read the latest `subagents:record` entry per id, which can now be `status: "running"` or `"queued"`, and the new `subagents:workflow-run` entry; RPC gains `stopReason` and saved-record answers from `get` and `workflow_get` ([docs/rpc.md](docs/rpc.md)).
+
+### Changed
+- **Subagent sessions no longer clutter `/resume` or take over `pi --continue`** ([#402](https://github.com/tintinweb/pi-subagents/issues/402)). A persisted subagent's session is now saved in `<sessions dir>/<parent-session-id>/`, which pi does not list, so after a crash `pi --continue` opens your conversation instead of a subagent's. Open a subagent's session with `pi --session <path>`. Existing session files are not moved; the new `sessionLayout` setting set to `flat` restores the old layout.
 
 ### Fixed
 - **`@handle` keeps working after `/reload`, a restart or reopening the session.** Agent names were kept only in memory, so after a reload `@explore` no longer reached the agent this session called that, and a new Explore could take the name. Session start now rebuilds the names from the session's saved records. A reopened agent also keeps its id now, as with `Agent({ resume })`, instead of getting a new one.
