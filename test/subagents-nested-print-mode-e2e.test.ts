@@ -24,6 +24,7 @@ import {
   agentCall,
   type FauxResponder,
   type PrintModeRun,
+  RM_SESSION_DIR,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -151,7 +152,7 @@ describe("PR #164 nested agents through the real print-mode boundary", () => {
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    if (cwd) rmSync(cwd, RM_SESSION_DIR);
     cwd = undefined;
   });
 

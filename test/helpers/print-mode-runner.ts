@@ -84,6 +84,16 @@ export interface ManagerHandle {
   getRecord(id: string): unknown;
 }
 
+/**
+ * `rmSync` options for a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Node's retries cover that, and still fail
+ * loudly if something holds the directory for seconds.
+ */
+export const RM_SESSION_DIR = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
+
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
 export type FauxReply = string | FauxContentBlock | FauxContentBlock[] | AssistantMessage;
 
@@ -492,7 +502,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) rmSync(cwd, RM_SESSION_DIR);
   };
 
   // --- drive the turn under a wall-clock guard ---

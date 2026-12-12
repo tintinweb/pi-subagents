@@ -23,6 +23,7 @@ import {
   agentCall,
   isSubagentContext,
   type PrintModeRun,
+  RM_SESSION_DIR,
   type RunPrintModeOptions,
   runPrintMode,
   toolResultsNamed,
@@ -109,7 +110,7 @@ afterEach(async () => {
     restore("HOME", savedEnv.home);
     savedEnv = undefined;
   }
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs) rmSync(dir, RM_SESSION_DIR);
   dirs = [];
   runs = [];
 });

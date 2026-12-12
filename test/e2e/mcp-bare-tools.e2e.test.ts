@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/pi-ai";
 import { fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agentCall, agentToolResults, type PrintModeRun, routeBySession, runPrintMode } from "../helpers/print-mode-runner.js";
+import { agentCall, agentToolResults, type PrintModeRun, RM_SESSION_DIR, routeBySession, runPrintMode } from "../helpers/print-mode-runner.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -38,7 +38,7 @@ describe("bare mcp__ entries in tools: (real pi MCP, stdio server, faux model)",
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    if (cwd) rmSync(cwd, RM_SESSION_DIR);
   });
 
   /** Spawn an agent with `tools`; it calls `secret`, then `echo`, and reports both results. */

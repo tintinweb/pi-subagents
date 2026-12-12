@@ -26,6 +26,7 @@ import {
   agentToolResults,
   isSubagentContext,
   type PrintModeRun,
+  RM_SESSION_DIR,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -44,7 +45,7 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    for (const d of tmpDirs.splice(0)) rmSync(d, RM_SESSION_DIR);
   });
 
   function projectDir(settings: Record<string, unknown>): string {
