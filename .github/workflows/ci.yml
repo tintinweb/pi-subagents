@@ -77,3 +77,22 @@ jobs:
         run: npm run typecheck
       - name: Test suite against current Pi
         run: npx vitest run --reporter=dot
+
+  # Windows, at the pinned Pi. Users run this extension on Windows, and some
+  # failures only show there (path separators, locked temp dirs, 8.3 short
+  # paths). Not blocking yet: the suite has known Windows failures. Drop
+  # continue-on-error once it is green.
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Test suite
+        run: npx vitest run --reporter=dot

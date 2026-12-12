@@ -13,7 +13,7 @@
  * runs pin `live: false`, since a real model has no reason to emit these calls.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxText, fauxToolCall } from "@earendil-works/pi-ai";
@@ -24,6 +24,7 @@ import {
   isSubagentContext,
   type PrintModeRun,
   type RunPrintModeOptions,
+  removeSessionDir,
   runPrintMode,
   toolResultsNamed,
 } from "../helpers/print-mode-runner.js";
@@ -109,7 +110,7 @@ afterEach(async () => {
     restore("HOME", savedEnv.home);
     savedEnv = undefined;
   }
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs) await removeSessionDir(dir);
   dirs = [];
   runs = [];
 });

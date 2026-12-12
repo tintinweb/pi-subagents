@@ -488,7 +488,7 @@ describe("/agents → Settings writes only the changed setting", () => {
     const first = drivePage([]);
     await agents(first.ctx);
     expect(first.page.header).toContain("Saving to: Global · Tab to switch");
-    expect(first.page.header).toContain("agent-dir/subagents.json");
+    expect(first.page.header).toContain(join("agent-dir", "subagents.json"));
 
     writeJson(projectFile(), {});
     const second = drivePage([]);

@@ -16,7 +16,7 @@
  * proves the detector can see parallelism at all, so `maxInFlight === 1` is a
  * result rather than a broken probe.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/pi-ai";
@@ -26,6 +26,7 @@ import {
   agentToolResults,
   isSubagentContext,
   type PrintModeRun,
+  removeSessionDir,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -44,7 +45,7 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    for (const d of tmpDirs.splice(0)) await removeSessionDir(d);
   });
 
   function projectDir(settings: Record<string, unknown>): string {

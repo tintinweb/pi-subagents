@@ -42,6 +42,7 @@
  * names. See `test/subagents-print-mode-e2e.test.ts` for usage.
  */
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,6 +83,19 @@ export interface ManagerHandle {
   waitForAll(): Promise<void>;
   hasRunning(): boolean;
   getRecord(id: string): unknown;
+}
+
+/**
+ * Removes a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Async `rm`, because only it retries an
+ * EBUSY on the directory itself; `rmSync` retries only after ENOTEMPTY. Still
+ * fails if the directory stays held for about 5 s.
+ */
+export function removeSessionDir(dir: string): Promise<void> {
+  return rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
@@ -492,7 +506,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) await removeSessionDir(cwd);
   };
 
   // --- drive the turn under a wall-clock guard ---

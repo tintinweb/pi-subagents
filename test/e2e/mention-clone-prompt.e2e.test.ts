@@ -170,7 +170,8 @@ describe("mention clone system prompt against a real parent session", () => {
     expect(rendered(clone)).toBe(parentPromptAtMention);
   });
 
-  it("matches a cwd with backslashes as pi renders it", async () => {
+  // On Windows a backslash is a path separator, not part of a name.
+  it.skipIf(process.platform === "win32")("matches a cwd with backslashes as pi renders it", async () => {
     // A legal filename on POSIX; pi renders it with forward slashes, as for a Windows path.
     const { clone, parentPromptAtMention } = await run("idle", "back\\slash");
     expect(clone.sections?.cwd).toContain("back/slash");
