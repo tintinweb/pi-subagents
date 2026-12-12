@@ -131,7 +131,9 @@ export type CacheRetentionSetting = CacheRetention | 'inherit';
  * - `per-parent`: in a folder named after the spawning session's id, beside
  *   that session's file. pi reads its sessions folder one level deep, so
  *   `--continue`, `/resume` and id lookup see only the user's own sessions.
- * - `flat`: beside the spawning session's file, where pi lists it.
+ * - `flat`: pi's own session folder for the agent's cwd, as before: beside
+ *   the spawning session's file unless the agent runs in a worktree or pi was
+ *   started with `--session-dir`.
  */
 export type SessionLayout = 'per-parent' | 'flat';
 

@@ -3834,7 +3834,7 @@ Terse command-style prompts produce shallow, generic work.
         {
           id: "sessionLayout",
           label: "Subagent session layout",
-          description: "per-parent: saved in a folder named after this session, out of /resume and --continue; flat: beside it, nested in /resume",
+          description: "per-parent: saved in a folder named after this session, out of /resume and --continue; flat: pi's own session folder, listed in /resume",
           currentValue: getSessionLayout(),
           values: ["per-parent", "flat"],
         },

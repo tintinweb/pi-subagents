@@ -190,9 +190,9 @@ export interface SubagentsSettings {
    * Where a persisted subagent's session file is created. Defaults to
    * `per-parent`: a folder named after the spawning session's id, beside that
    * session, so `pi --continue`, `/resume` and id lookup list only the user's
-   * own conversations. `flat` creates it beside the spawning session, where
-   * `/resume` nests it under its parent. An agent's `session_dir:` frontmatter
-   * wins over both.
+   * own conversations. `flat` creates it in pi's own session folder for the
+   * agent's cwd, as before, which is normally beside the spawning session.
+   * An agent's `session_dir:` frontmatter wins over both.
    */
   sessionLayout?: SessionLayout;
   /**
