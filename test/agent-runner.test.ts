@@ -1218,7 +1218,7 @@ describe("agent-runner session layout", () => {
 
     await runAgent(parentCtx, "Explore", "go", { pi });
 
-    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/sessions/parent-id", { parentSession: "/sessions/parent.jsonl" });
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", join("/sessions", "parent-id"), { parentSession: "/sessions/parent.jsonl" });
   });
 
   it("creates it beside the parent with the flat layout", async () => {
@@ -1260,7 +1260,7 @@ describe("agent-runner session layout", () => {
     expect(sessionManagerForkFrom).toHaveBeenCalledWith(
       "/sessions/original-parent-id/explore.jsonl",
       "/child-cwd",
-      "/sessions/parent-id",
+      join("/sessions", "parent-id"),
       { parentSession: "/sessions/parent.jsonl" },
     );
   });
