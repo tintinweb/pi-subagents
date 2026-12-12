@@ -1,0 +1,44 @@
+name: Windows check (#402, temporary)
+
+on:
+  push:
+    branches: [tmp/402-windows]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+      # The real-pi layout test: the child session lands in <dir>/<parent-id>/,
+      # and pi's continueRecent and list return only the parent.
+      - name: Session layout e2e (default temp dir)
+        run: npx vitest run test/e2e/lost-work.e2e.test.ts --reporter=verbose
+
+      # Same test with the session folder pushed past Windows' 260-char MAX_PATH:
+      # mkdtemp() uses TEMP, so cwd and the sessions dir both sit under it.
+      - name: Session layout e2e (deep temp dir, paths past 260 chars)
+        shell: pwsh
+        run: |
+          $deep = Join-Path $env:RUNNER_TEMP ("d" * 60 + "\" + "e" * 60 + "\" + "f" * 60)
+          New-Item -ItemType Directory -Force -Path $deep | Out-Null
+          Write-Host "TEMP = $deep ($($deep.Length) chars)"
+          $env:TEMP = $deep
+          $env:TMP = $deep
+          npx vitest run test/e2e/lost-work.e2e.test.ts --reporter=verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit tests touched by the PR
+        run: npx vitest run test/agent-runner.test.ts test/settings.test.ts test/settings-defaults.test.ts test/settings-menu-wiring.test.ts
+
+      # For reference only: the suite has never run on Windows, so unrelated
+      # failures are expected and do not block.
+      - name: Full suite (reference)
+        continue-on-error: true
+        run: npm run test
