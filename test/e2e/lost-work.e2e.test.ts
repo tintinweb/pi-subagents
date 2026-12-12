@@ -13,7 +13,7 @@
  * runs pin `live: false`, since a real model has no reason to emit these calls.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxText, fauxToolCall } from "@earendil-works/pi-ai";
@@ -177,6 +177,39 @@ describe("background work the previous session lost", () => {
     const reply = await rpc(bus, "subagents:rpc:get", { agentId: id });
     expect(reply).toMatchObject({ success: true, data: { agent: { id, status: "completed" } } });
     expect(reply.data.agent.saved).toBeUndefined();
+  }, 60_000);
+
+  it("keeps the lost agent's session out of pi --continue and /resume, in a folder named after its parent", async () => {
+    const { cwd, sessionDir } = project();
+    const first = SessionManager.create(cwd, sessionDir);
+    let childStarted = false;
+    await firstSessionEndingMidRun({
+      prompt: "start the audit",
+      cwd,
+      live: false,
+      isolateGlobals: false, // the shared home from project()
+      sessionManager: first,
+      respond: (context) => {
+        if (isSubagentContext(context)) {
+          childStarted = true;
+          return stillWorking();
+        }
+        return asText(context).includes("Agent ID")
+          ? fauxText("started")
+          : agentCall({ prompt: "audit the parser", description: "Audit the parser", run_in_background: true });
+      },
+    }, () => childStarted);
+    const parentFile = first.getSessionFile() as string;
+    const childDir = join(sessionDir, first.getSessionId());
+    expect(await waitFor(() => existsSync(childDir) && readdirSync(childDir).some((f) => f.endsWith(".jsonl"))), "the child's session is in its parent's folder").toBe(true);
+    // The child wrote last, as when the process dies mid-run: the newest file
+    // pi could find must still be the parent's.
+    const childFile = join(childDir, readdirSync(childDir).find((f) => f.endsWith(".jsonl")) as string);
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(childFile, later, later);
+
+    expect(SessionManager.continueRecent(cwd, sessionDir).getSessionFile()).toBe(parentFile);
+    expect((await SessionManager.list(cwd, sessionDir)).map((s) => s.path)).toEqual([parentFile]);
   }, 60_000);
 
   it("answers RPC get from the saved record for a lost agent nobody resumed", async () => {

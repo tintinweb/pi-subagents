@@ -127,6 +127,17 @@ export type WidgetMode = 'all' | 'background' | 'off';
 export type CacheRetentionSetting = CacheRetention | 'inherit';
 
 /**
+ * Where a persisted subagent's pi session is created:
+ * - `per-parent`: in a folder named after the spawning session's id, beside
+ *   that session's file. pi reads its sessions folder one level deep, so
+ *   `--continue`, `/resume` and id lookup see only the user's own sessions.
+ * - `flat`: pi's own session folder for the agent's cwd, as before: beside
+ *   the spawning session's file unless the agent runs in a worktree or pi was
+ *   started with `--session-dir`.
+ */
+export type SessionLayout = 'per-parent' | 'flat';
+
+/**
  * How much of the conversation viewer's transcript is rendered as Markdown.
  * - `off`: every line wraps as literal text, as it did before the mode existed.
  * - `assistant`: assistant text renders as Markdown; tool results stay verbatim

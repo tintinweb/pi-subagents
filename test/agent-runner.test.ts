@@ -158,6 +158,7 @@ import {
   setDefaultMaxTurns,
   setGraceTurns,
   setRememberAgents,
+  setSessionLayout,
 } from "../src/agent-runner.js";
 import { setCacheRetention } from "../src/cache-retention.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
@@ -237,6 +238,7 @@ beforeEach(() => {
   // The setting is process-global; a test that flips it must not leak the
   // flip into the next one.
   setRememberAgents(true);
+  setSessionLayout("per-parent");
   settingsManagerGetSessionDir.mockReset();
   settingsManagerGetSessionDir.mockReturnValue(undefined);
   settingsManagerCreate.mockClear();
@@ -1197,6 +1199,68 @@ describe("agent-runner session persistence", () => {
     expect(sessionManagerCreate).toHaveBeenCalledWith(
       "/repo",
       "/repo/.seams/pi-sessions/seam-plan-reviewer",
+      { parentSession: "/sessions/parent.jsonl" },
+    );
+  });
+});
+
+describe("agent-runner session layout", () => {
+  /** The shared ctx, with the session id `per-parent` names the folder after. */
+  const parentCtx = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: vi.fn(() => "parent-id") } } as any;
+
+  beforeEach(() => {
+    settingsManagerGetSessionDir.mockReturnValue("/normal/pi/sessions");
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+  });
+
+  it("creates a child in a folder named after its parent session, beside the parent's file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", join("/sessions", "parent-id"), { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("creates it beside the parent with the flat layout", async () => {
+    setSessionLayout("flat");
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("keeps an agent's own session_dir over the layout", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true, sessionDir: "/agent/own" }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("leaves a child where pi puts it when its parent has no session file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+    const unsaved = { ...parentCtx, sessionManager: { ...parentCtx.sessionManager, getSessionFile: vi.fn(() => undefined) } } as any;
+
+    await runAgent(unsaved, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: undefined });
+  });
+
+  it("puts the copy another parent's resume makes in that parent's folder", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    sessionManagerOpen.mockReturnValueOnce({
+      kind: "reopened-session-manager",
+      getHeader: () => ({ parentSession: "/sessions/original-parent.jsonl" }),
+      getCwd: () => "/child-cwd",
+    });
+
+    await runAgent(parentCtx, "Explore", "carry on", { pi, resumeSessionFile: "/sessions/original-parent-id/explore.jsonl" });
+
+    expect(sessionManagerForkFrom).toHaveBeenCalledWith(
+      "/sessions/original-parent-id/explore.jsonl",
+      "/child-cwd",
+      join("/sessions", "parent-id"),
       { parentSession: "/sessions/parent.jsonl" },
     );
   });
