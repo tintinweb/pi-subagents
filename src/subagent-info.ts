@@ -110,12 +110,12 @@ export function toSubagentInfo(record: AgentRecord, now = Date.now()): SubagentI
 }
 
 /**
- * A saved `subagents:record` entry as `SubagentInfo`. A `running` entry with no
- * live agent behind it was lost when the session ended, so it reads as stopped
- * by the session ending, as `get_subagent_result` reports it.
+ * A saved `subagents:record` entry as `SubagentInfo`. A `running` or `queued`
+ * entry with no live agent behind it was lost when the session ended, so it
+ * reads as stopped by the session ending, as `get_subagent_result` reports it.
  */
 export function savedSubagentInfo(entry: AgentRecordEntryData): SubagentInfo {
-  const lost = entry.status === "running";
+  const lost = entry.status === "running" || entry.status === "queued";
   const stopReason = lost ? "session_end" : entry.stopReason;
   return {
     id: entry.id,

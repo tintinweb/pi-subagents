@@ -400,11 +400,14 @@ export class AgentManager {
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
   /**
-   * A run's session exists and `record.sessionFile` is known: after session
-   * creation for a spawn, at start for a resume, which reuses its session, and
-   * when a foreground run that has its session is handed to the background.
+   * The record changed in a way a later session must see if this process dies
+   * before the run settles: it entered the queue, left it by being stopped
+   * (which sends no completion), or its session exists and `record.sessionFile`
+   * is known — after session creation for a spawn, at start for a resume,
+   * which reuses its session, and when a foreground run that has its session is
+   * handed to the background.
    */
-  private onSessionReady?: OnAgentStart;
+  private onCheckpoint?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
   private onSteered?: OnAgentSteered;
@@ -468,11 +471,11 @@ export class AgentManager {
     onCompact?: OnAgentCompact,
     onUsage?: OnAgentUsage,
     onSteered?: OnAgentSteered,
-    onSessionReady?: OnAgentStart,
+    onCheckpoint?: OnAgentStart,
   ) {
     this.onComplete = onComplete;
     this.onStart = onStart;
-    this.onSessionReady = onSessionReady;
+    this.onCheckpoint = onCheckpoint;
     this.onCompact = onCompact;
     this.onUsage = onUsage;
     this.onSteered = onSteered;
@@ -679,6 +682,7 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.onCheckpoint?.(record);
       options.onQueued?.(id, this.queue.filter(e => e.pool === pool).length - 1);
       return id;
     }
@@ -985,7 +989,7 @@ export class AgentManager {
           record.pendingSteers = undefined;
         }
         options.onSessionCreated?.(session);
-        this.onSessionReady?.(record);
+        this.onCheckpoint?.(record);
       },
     })
       .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried }) => {
@@ -1305,7 +1309,7 @@ export class AgentManager {
     record.resultConsumed = false;
     // Now a background run, so it gets the record a background spawn writes at
     // session creation. Without a session yet, that creation still lies ahead.
-    if (record.session) this.onSessionReady?.(record);
+    if (record.session) this.onCheckpoint?.(record);
     // A freed foreground slot may have unblocked a queued blocking spawn.
     this.drainQueue();
     return true;
@@ -1370,6 +1374,7 @@ export class AgentManager {
           },
           release: () => {},
         });
+        this.onCheckpoint?.(record);
       } else {
         start();
       }
@@ -1499,7 +1504,7 @@ export class AgentManager {
     record.startedAt = Date.now();
     if (occupiesPoolSlot(record)) this.runningBackground++;
     this.onStart?.(record);
-    this.onSessionReady?.(record);
+    this.onCheckpoint?.(record);
 
     // Fresh abort controller so /agents stop and steering target THIS run rather
     // than the previous one's settled controller.
@@ -1703,10 +1708,13 @@ export class AgentManager {
     // Remove from queue if queued. No decrement — the slot was never taken —
     // and no onComplete, matching what a queued background abort has always
     // done; a blocking caller learns of the stop from its own tool result.
+    // The checkpoint saves the stop instead, or the record saved when it was
+    // queued would read as lost.
     if (record.status === "queued") {
       this.dequeue(q => q.id === id);
       record.status = "stopped";
       record.completedAt = Date.now();
+      this.onCheckpoint?.(record);
       return true;
     }
 

@@ -2,8 +2,9 @@
  * lost-agents.test.ts — telling the model about background agents a previous
  * session lost.
  *
- * A top-level background agent writes a `running` record once its session
- * exists. If the process dies before the agent settles, or the session shuts
+ * A top-level background agent writes a `queued` record while it waits for a
+ * slot and a `running` record once its session exists. If the process dies
+ * before the agent settles, or the session shuts
  * down while it runs, the next session finds that record (or the shutdown's
  * `stopped` + `session_end` one) and reports the agent once, as a `stopped`
  * task notification delivered with the next user turn — what Claude Code does
@@ -440,6 +441,108 @@ describe("a background agent the previous session lost", () => {
     expect(await second.prompt()).toBeUndefined();
   });
 
+  describe("while queued for a slot", () => {
+    beforeEach(() => {
+      writeFileSync(join(hermetic!.dir, ".pi", "subagents.json"), JSON.stringify({ schedulingEnabled: false, outputTranscript: false, maxConcurrent: 1 }));
+    });
+
+    /** One background agent holding the only slot, and a second one queued behind it. */
+    async function queueBehindOne(branch: any[]) {
+      runUntilAborted(sessionFile);
+      const first = boot(branch);
+      const running = await first.agent({ prompt: "Audit the parser.", run_in_background: true });
+      const queued = await first.agent({ prompt: "Audit the lexer.", description: "Audit the lexer", run_in_background: true });
+      expect(textOf(queued)).toMatch(/queued/i);
+      return { first, runningId: (running as any).details.agentId as string, queuedId: (queued as any).details.agentId as string };
+    }
+
+    it("is reported after a crash, as never started, to be spawned again", async () => {
+      const branch: any[] = [];
+      const { queuedId } = await queueBehindOne(branch);
+      expect(records(branch).at(-1)).toMatchObject({ id: queuedId, status: "queued", background: true });
+      crash();
+
+      const second = boot(branch);
+      await second.start();
+
+      const message = await second.prompt();
+      expect(message.content).toContain(`<task-id>${queuedId}</task-id>`);
+      expect(message.content).toContain("It was still queued for a slot when the previous session ended and never started, so there is nothing to resume. Spawn it again with the Agent tool if it is still needed.");
+      const row = message.details.others.find((d: any) => d.id === queuedId);
+      expect(row.resultPreview.split("\n")[0]).toBe("queued when the previous session ended, never started — spawn it again");
+      expect(row.resultPreview).not.toContain("Resume it by calling");
+    });
+
+    it("is not reported once stopped before it started", async () => {
+      const branch: any[] = [];
+      const { first, queuedId } = await queueBehindOne(branch);
+      await first.start();
+      expect(await rpc(first.bus, "subagents:rpc:stop", { agentId: queuedId })).toMatchObject({ success: true });
+      expect(records(branch).at(-1)).toMatchObject({ id: queuedId, status: "stopped" });
+      crash();
+
+      const second = boot(branch);
+      await second.start();
+
+      expect((await second.prompt())?.content).not.toContain(queuedId);
+    });
+
+    it("is reported as resumable once it started and then was lost", async () => {
+      const branch: any[] = [];
+      const { first, runningId, queuedId } = await queueBehindOne(branch);
+      await first.start();
+      await rpc(first.bus, "subagents:rpc:stop", { agentId: runningId });
+      await vi.waitFor(() => expect(records(branch).at(-1)).toMatchObject({ id: queuedId, status: "running", sessionFile }));
+      crash();
+
+      const second = boot(branch);
+      await second.start();
+
+      const message = await second.prompt();
+      expect(message.content).toContain(`<task-id>${queuedId}</task-id>`);
+      expect(message.content).not.toContain(`<task-id>${runningId}</task-id>`);
+      expect(message.content).toContain("Resume it by calling the Agent tool with `resume` set to its id");
+    });
+
+    it("reports a background resume still queued as resumable", async () => {
+      const branch: any[] = [];
+      settleWith("FIRST ANSWER", sessionFile);
+      const first = boot(branch);
+      const done = await first.agent({ prompt: "Audit the parser.", run_in_background: true });
+      const id = (done as any).details.agentId as string;
+      await vi.waitFor(() => expect(records(branch).at(-1)).toMatchObject({ id, status: "completed" }));
+      runUntilAborted(sessionFile);
+      await first.agent({ prompt: "Audit the lexer.", description: "Audit the lexer", run_in_background: true });
+      await first.agent({ prompt: "Continue.", resume: id, run_in_background: true });
+      expect(records(branch).at(-1)).toMatchObject({ id, status: "queued", sessionFile });
+      crash();
+
+      const second = boot(branch);
+      await second.start();
+
+      const message = await second.prompt();
+      expect(message.content).toContain(`<task-id>${id}</task-id>`);
+      expect(message.content).not.toContain("never started");
+    });
+
+    it("reads as stopped by the session ending in get_subagent_result", async () => {
+      const branch: any[] = [];
+      const { queuedId } = await queueBehindOne(branch);
+      crash();
+
+      const second = boot(branch);
+      const out = textOf(
+        await second.tools.get("get_subagent_result").execute("tc-read", { agent_id: queuedId }, undefined, undefined, second.context),
+      );
+
+      expect(out).toContain("Status: stopped (stopped when the previous session ended");
+      expect(out).not.toContain("queued");
+      await second.start();
+      const reply = await rpc(second.bus, "subagents:rpc:get", { agentId: queuedId });
+      expect(reply).toMatchObject({ success: true, data: { agent: { id: queuedId, status: "stopped", stopReason: "session_end", saved: true } } });
+    });
+  });
+
   it("does not report a foreground agent the session shutdown stopped as a lost background agent", async () => {
     const branch: any[] = [];
     runUntilAborted(sessionFile);
@@ -543,19 +646,19 @@ describe("AgentManager", () => {
     manager.dispose();
   });
 
-  it("reports a foreground run handed to the background as session-ready", async () => {
+  it("reports a foreground run handed to the background as a checkpoint", async () => {
     runUntilAborted(sessionFile);
-    const onSessionReady = vi.fn();
-    const manager = new AgentManager(undefined, undefined, undefined, undefined, undefined, undefined, onSessionReady);
+    const onCheckpoint = vi.fn();
+    const manager = new AgentManager(undefined, undefined, undefined, undefined, undefined, undefined, onCheckpoint);
     void manager.spawnAndWait(makePi().pi as any, ctx() as any, "Explore", "a", { description: "a" });
-    await vi.waitFor(() => expect(onSessionReady).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(onCheckpoint).toHaveBeenCalledTimes(1));
     const [record] = manager.listAgents();
-    expect(onSessionReady.mock.lastCall![0].isBackground).toBeFalsy();
+    expect(onCheckpoint.mock.lastCall![0].isBackground).toBeFalsy();
 
     expect(manager.sendToBackground(record.id)).toBe(true);
 
-    expect(onSessionReady).toHaveBeenCalledTimes(2);
-    expect(onSessionReady.mock.lastCall![0]).toMatchObject({ id: record.id, isBackground: true });
+    expect(onCheckpoint).toHaveBeenCalledTimes(2);
+    expect(onCheckpoint.mock.lastCall![0]).toMatchObject({ id: record.id, isBackground: true });
     manager.abortAll();
     manager.dispose();
   });

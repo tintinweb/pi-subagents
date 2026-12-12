@@ -12,8 +12,10 @@
  * names the session file the conversation lives in, so the id the model holds
  * still leads somewhere after eviction, a reload or a restart.
  *
- * A top-level background agent also appends one when its session is created,
- * with `status: "running"`. Its settle entry supersedes it; if the process dies
+ * A top-level background agent also appends one when it is queued for a slot,
+ * with `status: "queued"`, when its session is created, with `status:
+ * "running"`, and when it is stopped while still queued. Its settle entry
+ * supersedes the first two; if the process dies
  * first, or the shutdown stop never lands, that entry is what the next session
  * finds — see {@link findLostAgentEntries}.
  */
@@ -210,8 +212,9 @@ export function unnotifiedLatestEntries<T>(
 
 /**
  * Background agents a previous session lost: the latest entry of each id on
- * the branch says it was still `running` (the process died before it settled,
- * or its shutdown stop never landed), or `stopped` by the session ending. A
+ * the branch says it was still `queued` or `running` (the process died before
+ * it settled, or its shutdown stop never landed), or `stopped` by the session
+ * ending. A
  * user's stop is not a loss, and an agent live in this process is not lost. One
  * whose loss the model was already told about, by a notice in the session after
  * that entry, is left out. Oldest first.
@@ -223,7 +226,7 @@ export function findLostAgentEntries(
   return unnotifiedLatestEntries(entries, AGENT_RECORD_ENTRY_TYPE, isAgentRecordEntryData, (data) => data.id).filter(
     (data) =>
       data.background === true &&
-      (data.status === "running" || (data.status === "stopped" && data.stopReason === "session_end")) &&
+      (data.status === "queued" || data.status === "running" || (data.status === "stopped" && data.stopReason === "session_end")) &&
       !isLive(data.id),
   );
 }

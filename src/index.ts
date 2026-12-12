@@ -621,10 +621,12 @@ export default function (pi: ExtensionAPI) {
   }, (record, message) => {
     pi.events.emit("subagents:steered", { ...toSubagentInfo(record), message });
   }, (record) => {
-    // A `running` record, so an agent the process loses before it settles still
-    // leaves something behind: the next session reports it and resume can reopen
-    // it (findLostAgentEntries). The settle record supersedes this one. Written
-    // once the session file is known, since that is what makes it reopenable.
+    // A `queued` or `running` record, so an agent the process loses before it
+    // settles still leaves something behind: the next session reports it and
+    // resume can reopen it (findLostAgentEntries). The settle record supersedes
+    // it. Written when the agent is queued, again once the session file is
+    // known, since that is what makes it reopenable, and when a queued agent is
+    // stopped, which sends no completion.
     if (!record.isBackground || !isTopLevelAgent(record)) return;
     try {
       pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
@@ -726,9 +728,10 @@ export default function (pi: ExtensionAPI) {
    * the run finished: a days-old result must not read as current (#436).
    */
   const formatSavedAgentRecord = (entry: AgentRecordEntryData): string => {
-    // A `running` entry with no live record is an agent the previous session
-    // lost before it settled (see findLostAgentEntries): it is not running now.
-    const saved: AgentRecordEntryData = entry.status === "running" ? { ...entry, status: "stopped", stopReason: "session_end" } : entry;
+    // A `running` or `queued` entry with no live record is an agent the previous
+    // session lost before it settled (see findLostAgentEntries): it is not
+    // running now.
+    const saved: AgentRecordEntryData = entry.status === "running" || entry.status === "queued" ? { ...entry, status: "stopped", stopReason: "session_end" } : entry;
     return `Agent: ${saved.id}\n` +
     `Type: ${getDisplayName(saved.type)} | Status: ${saved.status}${getStatusNote(saved.status, saved.stopReason)} | Duration: ${saved.completedAt ? formatDuration(saved.startedAt, saved.completedAt) : "unknown"}\n` +
     (saved.completedAt ? `Finished: ${new Date(saved.completedAt).toISOString().slice(0, 16)}Z (${formatAge(saved.completedAt)} ago)\n` : "") +
@@ -777,14 +780,21 @@ export default function (pi: ExtensionAPI) {
       // cannot be resumed, and a cheaper look at progress than a resume.
       const outputFile = entry.outputFile !== undefined && existsSync(entry.outputFile) ? entry.outputFile : undefined;
       const summary = `Background agent "${entry.description}" didn't finish before the previous session ended`;
-      const note = reopen.ok
+      // A spawn still waiting for a slot has no session yet, so there is
+      // nothing to resume. A queued resume has one, and reads as any lost run.
+      const neverStarted = entry.status === "queued" && entry.sessionFile === undefined;
+      const note = neverStarted
+        ? "It was still queued for a slot when the previous session ended and never started, so there is nothing to resume. Spawn it again with the Agent tool if it is still needed."
+        : reopen.ok
         ? "No completion record was found for it in the previous session. It may have been stopped, or it may have been running when the previous session ended — either way its transcript is saved, so its progress is not lost. " +
           (outputFile
             ? "Resume it by calling the Agent tool with `resume` set to its id, or check its output file for partial work, before assuming the task landed."
             : "Resume it by calling the Agent tool with `resume` set to its id, and ask for a status report before assuming the task landed.")
         : `It was running when the previous session ended and did not complete. It cannot be resumed — ${reopen.reason}.` +
           (outputFile ? " Check its output file for partial work." : "");
-      const headline = reopen.ok
+      const headline = neverStarted
+        ? "queued when the previous session ended, never started — spawn it again"
+        : reopen.ok
         ? "lost when the previous session ended — resume with Agent({ resume })"
         : `lost when the previous session ended — cannot be resumed: ${reopen.reason}`;
       return {
