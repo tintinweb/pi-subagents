@@ -207,6 +207,12 @@ export interface AgentRecord {
   toolUses: number;
   startedAt: number;
   completedAt?: number;
+  /**
+   * Why a `stopped` agent stopped, when it was not the user: `session_end` marks
+   * one stopped by the session shutting down. Its saved record then still counts
+   * as lost, and the next session tells the model about it.
+   */
+  stopReason?: "session_end";
   session?: AgentSession;
   abortController?: AbortController;
   promise?: Promise<string>;
@@ -283,8 +289,9 @@ export interface AgentRecord {
   compactionCount: number;
   /**
    * Whether this agent runs in the background. Tri-state, initialized at spawn
-   * from `SpawnOptions.isBackground` and flipped `false` → `true` (once, never
-   * back) by `sendToBackground`: `true` = background, `false` =
+   * from `SpawnOptions.isBackground`, flipped `false` → `true` by
+   * `sendToBackground`, and set for each resume of the agent: `true` for a
+   * background resume, `false` for a foreground one. `true` = background, `false` =
    * foreground (has an inline Agent tool-result surface), `undefined` = the
    * caller never declared it (e.g. a cross-extension RPC spawn, which is detached
    * and has no inline surface). The widget's background-only filter keys off this
@@ -378,6 +385,11 @@ export interface NotificationDetails {
   outputFile?: string;
   error?: string;
   resultPreview: string;
+  /**
+   * Set on the notice about work a previous session lost. Saved in the session,
+   * it is what keeps a later session from reporting the same loss again.
+   */
+  lostWork?: true;
   /** Additional agents in a group notification. */
   others?: NotificationDetails[];
 }
