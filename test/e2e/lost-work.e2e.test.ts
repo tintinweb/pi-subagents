@@ -109,7 +109,10 @@ afterEach(async () => {
     restore("HOME", savedEnv.home);
     savedEnv = undefined;
   }
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs) {
+    // Windows: an orphaned `sleep` from an aborted child keeps the cwd locked.
+    try { rmSync(dir, { recursive: true, force: true }); } catch (err) { if (process.platform !== "win32") throw err; }
+  }
   dirs = [];
   runs = [];
 });
