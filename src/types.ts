@@ -289,8 +289,9 @@ export interface AgentRecord {
   compactionCount: number;
   /**
    * Whether this agent runs in the background. Tri-state, initialized at spawn
-   * from `SpawnOptions.isBackground` and flipped `false` → `true` (once, never
-   * back) by `sendToBackground`: `true` = background, `false` =
+   * from `SpawnOptions.isBackground`, flipped `false` → `true` by
+   * `sendToBackground`, and set for each resume of the agent: `true` for a
+   * background resume, `false` for a foreground one. `true` = background, `false` =
    * foreground (has an inline Agent tool-result surface), `undefined` = the
    * caller never declared it (e.g. a cross-extension RPC spawn, which is detached
    * and has no inline surface). The widget's background-only filter keys off this
