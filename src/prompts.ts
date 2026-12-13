@@ -130,11 +130,11 @@ You are operating as a sub-agent invoked to handle a specific task.
       ? `\n\n<agent_instructions>\n${config.systemPrompt}\n</agent_instructions>`
       : "";
 
-    // Place shared/stable content first so the LLM's KV cache can reuse the
-    // inherited prefix across all subagent invocations. The parent prompt is
-    // placed verbatim (no wrapper tag) so it forms an identical byte prefix
-    // with the parent session, maximising KV cache hits. The <active_agent>
-    // tag and env block vary per call and are placed after the cached prefix.
+    // Stable content first, so children of the same agent type send an
+    // identical prefix and reuse each other's prompt cache. The <active_agent>
+    // tag and env block vary per call and come after it. A child never reuses
+    // the parent's cache: its tool list, which the cache key starts with,
+    // differs from the parent's (#497).
     return identity + "\n\n" + bridge + "\n\n" + activeAgentTag + envBlock + worktreeBlock + workflowBlock + delegationBlock + customSection + extrasSuffix;
   }
 
