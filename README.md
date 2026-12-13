@@ -1253,6 +1253,8 @@ This is useful for creating agents that inherit extension tools but should not h
 docs/                 # Long-form guides (shipped to npm; README links out to them)
   workflows.md        # SubagentWorkflow: writing, editing, saving and re-running scripts
   rpc.md              # Cross-extension integration: pi.events, subagents:rpc:*, manager registry
+  packages.md         # Shipping agents and workflows in a pi package; trusting package sources
+  translations.md     # Maintainer guide for syncing the README translations
 skills/
   workflow-authoring/ # SKILL.md: the SubagentWorkflow script reference, pointed at by the tool description
 examples/
@@ -1270,6 +1272,7 @@ src/
   agent-types.ts      # Unified agent registry (defaults + user), tool name resolution
   agent-file-toggle.ts # Locate/edit an agent's .md: enabled: toggle, eject to frontmatter
   agent-color.ts      # Claude Code/Agency Agents name color parsing and badge rendering
+  agent-source-badge.ts # /agents → Agent types: source badge, legend, highlighted-row description
 
   # Execution
   agent-runner.ts     # Session creation, execution, graceful max_turns, steer/resume
@@ -1284,6 +1287,9 @@ src/
   agent-record-entry.ts # The `subagents:record` session entry a top-level agent leaves; get_subagent_result's fallback, what resume and `@handle` reopen from, and what the lost-agent notice reads
   usage.ts            # Token usage shapes, accumulators, session-stats readers
   subagent-info.ts    # `SubagentInfo`: the agent fields every lifecycle event carries
+  workflow-info.ts    # `WorkflowInfo`/`WorkflowDetail`: the run fields workflow events and workflow_get/list carry
+  structured-output.ts # The `StructuredOutput` tool behind `agent(prompt, { schema })`
+  xml.ts              # XML escaping for `<task-notification>` payloads
 
   # Invocation surface
   invocation-config.ts # Shared tool-parameter schemas (isolation, join, thinking, ...)
@@ -1292,7 +1298,7 @@ src/
   model-scope.ts      # scopeModels allowlist policy, shared by top-level and nested tools
   mention.ts          # `@handle message` grammar: suggestion triggers and send parsing
   mention-clone.ts    # Run a mention's turn in a cloned conversation, off the main chat
-  cross-extension-rpc.ts # ping/spawn/stop/consume/steer/get/list RPC handlers over pi.events
+  cross-extension-rpc.ts # ping/spawn/stop/consume/steer/get/list/workflow_get/workflow_list RPC handlers over pi.events
 
   # Scheduling
   schedule.ts         # SubagentScheduler: cron / +10m / interval / ISO dispatch
@@ -1317,6 +1323,10 @@ src/
     host.ts           # WorkflowHost adapter over AgentManager
     task.ts           # local_workflow task record and batched progress updates
     entry.ts          # Session entries a workflow leaves: the flag run's card, and the run record resumeFromRunId and the lost-run notice read
+    journal.ts        # Per-run journal of settled agent() calls; the prefix resumeFromRunId replays
+    saved.ts          # Resolve SubagentWorkflow({ name }) to a saved script (.pi/.agents/user workflows/)
+    json-schema.ts    # Validate and lint a script-supplied JSON Schema (Ajv)
+    collisions.ts     # Step aside when another extension already offers a workflow tool
     tool-description.ts # Model-facing description carrying the orchestration patterns
   ui/
     agent-widget.ts       # Persistent widget: spinners, activity, status icons, theming
@@ -1327,6 +1337,7 @@ src/
     agent-mention.ts      # `@` roster (running, resumable, and startable agents) + popup rows
     agents-menu.ts        # /agents root menu, running agents, agent types and detail, create wizards
     schedule-menu.ts      # /agents → Scheduled jobs submenu
+    workflow-menu.ts      # /agents → Workflows submenu; opens the run inspector (also from FleetView)
     settings-menu.ts      # /agents → Settings page: filter, focus, number editor, terminal-sized list
     select-item.ts        # Collision-safe ctx.ui.select wrapper (numbered rows)
     workflow-card.ts      # Inline workflow card (tool result and session entry)
