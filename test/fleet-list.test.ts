@@ -202,11 +202,22 @@ function harness(
 }
 
 describe("formatFleetElapsed", () => {
-  it("renders integer seconds (no decimal, no suffix)", () => {
+  it("renders integer seconds under a minute", () => {
     expect(formatFleetElapsed(0)).toBe("0s");
     expect(formatFleetElapsed(11_000)).toBe("11s");
     expect(formatFleetElapsed(11_400)).toBe("11s");
     expect(formatFleetElapsed(11_600)).toBe("12s");
+    expect(formatFleetElapsed(59_000)).toBe("59s");
+  });
+  it("renders minutes and seconds under an hour (#472)", () => {
+    expect(formatFleetElapsed(59_600)).toBe("1m 0s"); // rounds up into the next unit
+    expect(formatFleetElapsed(60_000)).toBe("1m 0s");
+    expect(formatFleetElapsed(763_000)).toBe("12m 43s");
+    expect(formatFleetElapsed(3_599_000)).toBe("59m 59s");
+  });
+  it("renders hours and minutes from an hour on (#472)", () => {
+    expect(formatFleetElapsed(3_600_000)).toBe("1h 0m");
+    expect(formatFleetElapsed(13_037_000)).toBe("3h 37m");
   });
   it("floors negatives to 0s", () => {
     expect(formatFleetElapsed(-500)).toBe("0s");
@@ -531,7 +542,7 @@ describe("FleetList rendering", () => {
 describe("FleetList nested agents", () => {
   /** Visible rows of a render, each trimmed of the stats column. */
   function rows(h: Harness): string[] {
-    return h.render(200).map(plain).filter(l => /○|●/.test(l)).map(l => l.replace(/\s{2,}\d+s · .*$/, ""));
+    return h.render(200).map(plain).filter(l => /○|●/.test(l)).map(l => l.replace(/\s{2,}\d[\dhms ]* · .*$/, ""));
   }
 
   it("indents nested children under their parent, siblings earliest-launched first", () => {
