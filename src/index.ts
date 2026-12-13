@@ -91,7 +91,7 @@ import { findLostWorkflowRuns, latestWorkflowRunEntries, WORKFLOW_ENTRY_TYPE, WO
 import { createWorkflowHost } from "./workflow/host.js";
 import { appendJournal, readJournal, type WorkflowJournalEntry } from "./workflow/journal.js";
 import { extractMeta, type WorkflowMeta, workflowCallName } from "./workflow/meta.js";
-import { elapsedMs } from "./workflow/progress.js";
+import { elapsedMs, formatElapsed } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, savedRunResumable, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
@@ -315,7 +315,7 @@ export default function (pi: ExtensionAPI) {
           const costText = formatCost(d.totalCost ?? 0);
           if (costText) parts.push(costText);
         }
-        if (d.durationMs > 0) parts.push(formatMs(d.durationMs));
+        if (d.durationMs > 0) parts.push(formatElapsed(d.durationMs));
         if (parts.length) {
           line += "\n  " + parts.map(p => theme.fg("dim", p)).join(" " + theme.fg("dim", "·") + " ");
         }
@@ -2066,12 +2066,14 @@ Terse command-style prompts produce shallow, generic work.
 
       // ---- Completed / Steered ----
       if (details.status === "completed" || details.status === "steered") {
-        const duration = formatMs(details.durationMs);
         const isSteered = details.status === "steered";
         const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
         const s = stats(details);
         let line = icon + (s ? " " + s : "");
-        line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
+        // A run under a second is effectively instant: show no duration.
+        if (details.durationMs >= 1000) {
+          line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", formatElapsed(details.durationMs));
+        }
 
         if (expanded) {
           const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";

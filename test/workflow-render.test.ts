@@ -341,7 +341,7 @@ describe("header", () => {
       progress: [{ type: "workflow_phase", index: 0, title: "Review" }, ...sevenAgents],
       now: START + 72_000,
     });
-    expect(header).toContain("3/7 agents · 1m12s");
+    expect(header).toContain("3/7 agents · 1m 12s");
     expect(header).not.toMatch(/phase/i);
     expect(header).not.toMatch(/1\/1|\d+ phases?/);
   });

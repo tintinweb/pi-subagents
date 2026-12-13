@@ -251,6 +251,16 @@ describe("phases pane", () => {
     expect(rows[1]).not.toContain("✘");
   });
 
+  it("ends an agent row with its duration in the compact list form", () => {
+    const rows = rightRows(dialog({
+      progress: [
+        { type: "workflow_phase", index: 0, title: "Review" },
+        agentEntry({ index: 0, label: "a", phaseIndex: 0, state: "done", durationMs: 763_000 }),
+      ],
+    }));
+    expect(rows.find(r => r.includes(" a "))?.trimEnd()).toMatch(/12m43s$/);
+  });
+
   it("shows a cross once a phase has a failure", () => {
     const rows = leftRows(
       dialog({
@@ -422,6 +432,13 @@ describe("per-agent detail", () => {
     // Two providers can serve models whose short names read alike, so this pane
     // disambiguates where the row cannot.
     expect(rightRows(rows).map(bare).join("\n")).toContain("anthropic/claude-haiku-4-5");
+  });
+
+  it("reads a long run's duration in minutes and seconds", () => {
+    const rows = detail({
+      progress: [agentEntry({ index: 0, state: "done", tokens: 1000, toolCalls: 2, durationMs: 763_000 })],
+    });
+    expect(rightRows(rows).map(bare).join("\n")).toContain("2 tool calls · 12m 43s");
   });
 
   it("shows the thinking level and discloses one that was clamped", () => {
@@ -1109,7 +1126,7 @@ describe("header", () => {
     // it — the tool's name is the card's job, not the dialog's.
     expect(lines[0]).toBe(" review-changes");
     expect(lines[1]).toContain("Review changed files");
-    expect(lines[1]).toContain("1/2 agents · 1m12s");
+    expect(lines[1]).toContain("1/2 agents · 1m 12s");
   });
 });
 
