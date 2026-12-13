@@ -606,6 +606,8 @@ Cancelling a `wait: true` call (for example, with `Esc`) stops only the wait. Th
 
 A finished agent's result stays retrievable after its in-memory record is cleaned up (about ten minutes after it finishes) or lost to a reload: the final record is saved in the session as a `subagents:record` entry, and `get_subagent_result` answers from it by id or by handle, without the stats or the conversation (`verbose`). That answer states when the run finished and how long ago, since the entry lasts as long as the session and a days-old result would otherwise read as current.
 
+The tool result's `details` carry the same fields as the `Agent` tool's, including `agentId` and `status`, so an app that tracks agents from tool results sees an agent finish even when this read cancelled its completion notification. Answered from the saved record, `toolUses` is `0` and `tokens` is empty, and an agent the previous session lost reads as `stopped`.
+
 ### `steer_subagent`
 
 Send a steering message to a running agent. The message interrupts after the current tool execution.

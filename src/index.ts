@@ -19,7 +19,7 @@ import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
-import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, NOTIFICATION_MESSAGE_TYPE, reopenTarget } from "./agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, NOTIFICATION_MESSAGE_TYPE, reopenTarget, savedEntryAsNow } from "./agent-record-entry.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getSessionLayout, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setSessionLayout, steerAgent } from "./agent-runner.js";
 import { formatAgentTypeList, getAgentConfig, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, getToolDescriptionMode, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent, setToolDescriptionMode } from "./agent-types.js";
 import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
@@ -741,12 +741,9 @@ export default function (pi: ExtensionAPI) {
    * get_subagent_result's answer from a persisted record, once the live record
    * is gone. The record lasts as long as the session file, so it states when
    * the run finished: a days-old result must not read as current (#436).
+   * Takes the entry as {@link savedEntryAsNow} returns it.
    */
-  const formatSavedAgentRecord = (entry: AgentRecordEntryData): string => {
-    // A `running` or `queued` entry with no live record is an agent the previous
-    // session lost before it settled (see findLostAgentEntries): it is not
-    // running now.
-    const saved: AgentRecordEntryData = entry.status === "running" || entry.status === "queued" ? { ...entry, status: "stopped", stopReason: "session_end" } : entry;
+  const formatSavedAgentRecord = (saved: AgentRecordEntryData): string => {
     return `Agent: ${saved.id}\n` +
     `Type: ${getDisplayName(saved.type)} | Status: ${saved.status}${getStatusNote(saved.status, saved.stopReason)} | Duration: ${saved.completedAt ? formatDuration(saved.startedAt, saved.completedAt) : "unknown"}\n` +
     (saved.completedAt ? `Finished: ${new Date(saved.completedAt).toISOString().slice(0, 16)}Z (${formatAge(saved.completedAt)} ago)\n` : "") +
@@ -3360,8 +3357,9 @@ Terse command-style prompts produce shallow, generic work.
         // have to match on their own.
         const tombstone = manager.resolveMention(params.agent_id);
         const savedId = tombstone?.kind === "tombstone" ? tombstone.entry.id : params.agent_id;
-        const saved = findAgentRecordEntry(ctx, savedId, tombstone === undefined);
-        if (saved) {
+        const found = findAgentRecordEntry(ctx, savedId, tombstone === undefined);
+        if (found) {
+          const saved = savedEntryAsNow(found);
           outbox.cancel(saved.id);
           return textResult(formatSavedAgentRecord(saved), savedRecordDetails(saved));
         }

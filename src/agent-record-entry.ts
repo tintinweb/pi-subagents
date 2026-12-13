@@ -232,6 +232,20 @@ export function findLostAgentEntries(
 }
 
 /**
+ * A saved entry as it reads now. Call it only when no live record exists for
+ * the id: a `queued` or `running` entry then belongs to an agent the previous
+ * session lost before it settled, so it reads as stopped by the session
+ * ending. Everything that reports a saved entry's status goes through this, so
+ * the reply text, the tool result's `details` and RPC `get` agree.
+ * {@link findLostAgentEntries} reads the raw entry: it needs to see `running`.
+ */
+export function savedEntryAsNow(entry: AgentRecordEntryData): AgentRecordEntryData {
+  return entry.status === "queued" || entry.status === "running"
+    ? { ...entry, status: "stopped", stopReason: "session_end" }
+    : entry;
+}
+
+/**
  * Whether an evicted agent's saved conversation can be reopened, and the
  * agent type to reopen it under. Shared by `@handle`, `Agent({ resume })` and
  * a workflow's `resume`, so all three refuse the same cases in the same words;

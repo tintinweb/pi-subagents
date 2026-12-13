@@ -12,7 +12,7 @@
  * listener reading it off any `subagents:*` event gets two meanings.
  * (`subagents:usage`'s per-message `usage` predates this rule.)
  */
-import type { AgentRecordEntryData } from "./agent-record-entry.js";
+import { type AgentRecordEntryData, savedEntryAsNow } from "./agent-record-entry.js";
 import type { AgentRecord } from "./types.js";
 import { getLifetimeTotal, type ReportedUsage, toReportedUsage } from "./usage.js";
 
@@ -110,18 +110,17 @@ export function toSubagentInfo(record: AgentRecord, now = Date.now()): SubagentI
 }
 
 /**
- * A saved `subagents:record` entry as `SubagentInfo`. A `running` or `queued`
- * entry with no live agent behind it was lost when the session ended, so it
- * reads as stopped by the session ending, as `get_subagent_result` reports it.
+ * A saved `subagents:record` entry as `SubagentInfo`. A lost agent reads as
+ * stopped by the session ending ({@link savedEntryAsNow}), as
+ * `get_subagent_result` reports it.
  */
-export function savedSubagentInfo(entry: AgentRecordEntryData): SubagentInfo {
-  const lost = entry.status === "running" || entry.status === "queued";
-  const stopReason = lost ? "session_end" : entry.stopReason;
+export function savedSubagentInfo(saved: AgentRecordEntryData): SubagentInfo {
+  const entry = savedEntryAsNow(saved);
   return {
     id: entry.id,
     type: entry.type,
     description: entry.description,
-    status: lost ? "stopped" : entry.status,
+    status: entry.status,
     depth: 1,
     startedAt: entry.startedAt,
     ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
@@ -130,7 +129,7 @@ export function savedSubagentInfo(entry: AgentRecordEntryData): SubagentInfo {
     ...(entry.result !== undefined ? { result: entry.result } : {}),
     ...(entry.error !== undefined ? { error: entry.error } : {}),
     ...(entry.sessionFile !== undefined ? { sessionFile: entry.sessionFile } : {}),
-    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(entry.stopReason !== undefined ? { stopReason: entry.stopReason } : {}),
     saved: true,
   };
 }

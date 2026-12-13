@@ -113,4 +113,22 @@ describe("get_subagent_result details", () => {
       subagentType: "Explore",
     });
   });
+
+  // A saved `running` entry with no live record is an agent the previous session
+  // lost before it settled. The text reports it stopped; `details` must agree,
+  // or a host keeps showing it as working.
+  it("reports a lost agent's saved record as stopped, not running", async () => {
+    hermetic = hermeticDir({ settings: { outputTranscript: false, schedulingEnabled: false } });
+    const branch: any[] = [{
+      type: "custom",
+      customType: "subagents:record",
+      data: { id: "lost-1", type: "Explore", description: "Map the wiring", status: "running", startedAt: 1, background: true },
+    }];
+    const { b, context } = await boot(branch);
+
+    const read = await getResult(b, context, "lost-1");
+
+    expect(read.content[0].text).toContain("Status: stopped");
+    expect(read.details).toMatchObject({ agentId: "lost-1", status: "stopped" });
+  });
 });
