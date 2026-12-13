@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-13
+
 > **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.
 
 > **⚠️ Note — an extension that aborts a subagent's run now fails that run.** A child whose own extension calls `ctx.abort()` ends as an error instead of `completed`, so a workflow `agent()` call returns `null` even when the child wrote some text first. That text still shows as partial output in the `Agent` result and the transcript.
