@@ -2034,6 +2034,39 @@ describe("AgentManager — pool slot accounting on settle", () => {
   });
 });
 
+// #493 reported running background agents terminated the moment a sibling
+// finished. A finishing agent stops only the nested children it owns; its
+// top-level siblings own nothing in common with it and must keep running.
+describe("AgentManager — a background agent finishing leaves its siblings running (#493)", () => {
+  let manager: AgentManager;
+
+  afterEach(() => manager?.dispose());
+
+  it("siblings stay running and their runs are not aborted", async () => {
+    const resolvers = new Map<string, () => void>();
+    const signals = new Map<string, AbortSignal>();
+    vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, prompt: any, options: any) =>
+      new Promise<any>(resolve => {
+        signals.set(prompt, options.signal);
+        resolvers.set(prompt, () => resolve({ responseText: "done", session: mockSession(), aborted: false, steered: false }));
+      }),
+    );
+    manager = new AgentManager();
+
+    const firstId = manager.spawn(mockPi, mockCtx, "general-purpose", "first", { description: "first", isBackground: true });
+    const ids = ["second", "third"].map(p =>
+      manager.spawn(mockPi, mockCtx, "general-purpose", p, { description: p, isBackground: true }));
+
+    resolvers.get("first")!();
+    await manager.getRecord(firstId)?.promise;
+
+    expect(manager.getRecord(firstId)?.status).toBe("completed");
+    for (const id of ids) expect(manager.getRecord(id)?.status).toBe("running");
+    expect(signals.get("second")?.aborted).toBe(false);
+    expect(signals.get("third")?.aborted).toBe(false);
+  });
+});
+
 describe("AgentManager — drainQueue failure handling", () => {
   let manager: AgentManager;
 
