@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import {
   type AgentSession,
@@ -703,19 +703,20 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
  * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
 function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
+  const msg = finalAssistant(session, startIndex);
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
+  }
+  return undefined;
+}
+
+/** The last assistant message at or after `startIndex`: how this invocation's final turn ended. */
+function finalAssistant(session: AgentSession, startIndex: number): AssistantMessage | undefined {
   for (let i = session.messages.length - 1; i >= startIndex; i--) {
     const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "aborted") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "run was aborted";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+    if (msg.role === "assistant") return msg;
   }
   return undefined;
 }
@@ -1485,9 +1486,11 @@ export async function runAgent(
     // — the model answered in prose, or only ever called the tool invalidly.
     // Inside this `try`, so the turn tracking, the text collector and above all
     // the abort forwarding are still live: torn down first, a retry would be
-    // unkillable.
+    // unkillable. A run its own extension aborted (`ctx.abort()`, #494) is not
+    // asked again: the retry would override the abort.
     if (structuredCapture !== undefined && structuredCapture.json === undefined
-      && !run.aborted && options.signal?.aborted !== true) {
+      && !run.aborted && options.signal?.aborted !== true
+      && finalAssistant(session, startLen)?.stopReason !== "aborted") {
       structuredRetried = true;
       await session.prompt(structuredRetryPrompt(structuredCapture));
     }
