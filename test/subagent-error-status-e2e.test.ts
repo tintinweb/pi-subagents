@@ -105,4 +105,22 @@ describe("issue #144 — empty-error final turns must not be 'completed'", () =>
     expect(toolResult).toContain(FATAL);
     expect(toolResult).not.toContain("Partial output before the failure:");
   });
+
+  // #494 — the child's own extension aborted the run (no parent stop, no turn limit).
+  it("a run aborted from inside the child is a failure naming the reason, not an empty success", async () => {
+    const GUARD = "guard: refusing to call an unpinned model";
+    run = await runPrintMode({
+      prompt: "Delegate.",
+      respond: routeBySession({
+        parentInitial: agentCall({ run_in_background: false, description: "guarded", prompt: "Do work." }),
+        parentFinal: "parent done",
+        subagent: () => fauxAssistantMessage([], { stopReason: "aborted", errorMessage: GUARD }),
+      }),
+      live: false,
+    });
+
+    const toolResult = agentToolResult(run.parentSession);
+    expect(toolResult).toContain(GUARD);
+    expect(toolResult).not.toContain("No output.");
+  });
 });

@@ -607,6 +607,55 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
     expect(result.text).toBe("new partial"); // this resume's progress, not the prior answer
   });
 
+  // #494 — an extension inside the child called ctx.abort(): pi ends the run on
+  // an "aborted" turn that no parent stop or turn limit caused.
+  it("flags a final turn aborted from inside the child, with its reason (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard: model mismatch",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("guard: model mismatch");
+  });
+
+  it("flags an aborted final turn that carries no reason (#494)", async () => {
+    const session = sessionEnding({ role: "assistant", content: [], stopReason: "aborted" });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("flags an aborted final turn that left partial text, and keeps the text (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [{ type: "text", text: "half an ans" }], stopReason: "aborted", errorMessage: "aborted",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("aborted");
+    expect(result.responseText).toBe("half an ans");
+  });
+
+  it("resumeAgent flags an aborted resumed turn, not the prior clean one (#494)", async () => {
+    const { session } = createSession("");
+    session.messages.push(
+      { role: "assistant", content: [{ type: "text", text: "PREVIOUS ANSWER" }], stopReason: "stop" },
+    );
+    session.prompt = vi.fn(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "go", { type: "Explore" });
+
+    expect(result.failure).toBe("guard");
+    expect(result.text).toBe("");
+  });
+
   it("collector: a toolResult/user message_start no longer wipes collected assistant text", async () => {
     const { session, listeners } = createSession("");
     createAgentSession.mockResolvedValue({ session });
@@ -1448,6 +1497,20 @@ describe("agent-runner child drain", () => {
     const { session } = createSession("ANSWER");
     session.prompt.mockImplementationOnce(async () => {
       session.messages.push({ role: "assistant", content: [], stopReason: "error", errorMessage: "boom" });
+    });
+    const kid = child();
+    const manager = { settledChildren: () => [kid], waitForChild: async () => false };
+
+    await resumeAgent(session as any, "go", { type: "Explore", children: { manager: manager as any, parentAgentId: "p" } });
+
+    expect(session.prompt).toHaveBeenCalledTimes(1);
+    expect(kid.resultConsumed).toBeUndefined();
+  });
+
+  it("does not drain after a final turn aborted from inside the child (#494)", async () => {
+    const { session } = createSession("ANSWER");
+    session.prompt.mockImplementationOnce(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
     });
     const kid = child();
     const manager = { settledChildren: () => [kid], waitForChild: async () => false };
