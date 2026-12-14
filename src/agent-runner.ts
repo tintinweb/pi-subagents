@@ -10,11 +10,10 @@ import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-
 import {
   type AgentSession,
   type AgentSessionEvent,
-  createAgentSession,
   createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
-  DefaultResourceLoader,
+  type DefaultResourceLoader,
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
@@ -23,8 +22,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
-import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
-import { runInChildSessionContext } from "./child-context.js";
+import { installCacheRetention } from "./cache-retention.js";
+import { createChildSession, loadChildResources } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
@@ -1020,11 +1019,6 @@ export async function runAgent(
   //   "*" keeps all default-discovered extensions. Excluded extensions never
   //   bind handlers or register tools (their factory still runs once).
   //
-  // Suppress AGENTS.md/CLAUDE.md and APPEND_SYSTEM.md — upstream's
-  // buildSystemPrompt() re-appends both AFTER systemPromptOverride, which
-  // would defeat prompt_mode: replace and isolated: true. Parent context, if
-  // wanted, reaches the subagent via prompt_mode: append (parentSystemPrompt
-  // is embedded in systemPromptOverride) or inherit_context (conversation).
   // `ext:` selectors from the `tools:` CSV narrow which extension tools surface to
   // the LLM. They do NOT control loading — `extensions:` is the sole authority for
   // which extensions load. `ext:foo` against an extension that `extensions:` excluded
@@ -1088,7 +1082,7 @@ export async function runAgent(
         });
   const nestedCallGate: NestedCallGate = {};
 
-  const loader = new DefaultResourceLoader({
+  const loader = await loadChildResources({
     settingsManager,
     // pi's CLI hands its built-in extensions to the loader it builds; this one starts
     // with none. Forwarded as `builtin:` resources they load as in the main session —
@@ -1115,13 +1109,8 @@ export async function runAgent(
     additionalExtensionPaths,
     extensionsOverride,
     noSkills,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
     systemPromptOverride: () => systemPrompt,
-    appendSystemPromptOverride: () => [],
   });
-  await runInChildSessionContext(() => loader.reload());
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
   // go through `ext:`), so an unknown name there is unambiguously a typo. Previously
@@ -1370,43 +1359,24 @@ export async function runAgent(
         })
       : SessionManager.inMemory(effectiveCwd);
 
-  // Pi 0.80.8 replaced createAgentSession's modelRegistry option with
-  // modelRuntime, but ExtensionContext still exposes only the registry facade.
-  // Pass both so the full supported Pi range retains the parent's providers.
-  const parentModelRuntime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
-  const sessionOpts: Parameters<typeof createAgentSession>[0] & {
-    modelRegistry: ExtensionContext["modelRegistry"];
-    modelRuntime?: unknown;
-  } = {
+  const { session, modelFallbackMessage } = await createChildSession(ctx.modelRegistry, {
     cwd: effectiveCwd,
     agentDir,
     sessionManager,
     settingsManager: sessionSettingsManager,
-    modelRegistry: ctx.modelRegistry,
-    // `as never` is what keeps this assignable across the supported Pi range:
-    // pre-0.80.8 the field exists only via the `modelRuntime?: unknown` shim
-    // above, while newer Pi types it as `ModelRuntime` — a shape an opaque
-    // `unknown` read off the private facade field can never satisfy.
-    ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
     model,
+    thinkingLevel,
     tools: sessionTools,
+    ...(sessionExcludeTools && { excludeTools: sessionExcludeTools }),
     customTools: [...nestedTools, ...structuredTools],
     resourceLoader: loader,
-  };
-  if (sessionExcludeTools) {
-    sessionOpts.excludeTools = sessionExcludeTools;
-  }
-  if (thinkingLevel) {
-    sessionOpts.thinkingLevel = thinkingLevel;
-  }
-
-  const { session, modelFallbackMessage } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  });
   // Pi could not use the model the reopened conversation recorded and fell back
   // to its default. Warned the way pi warns at its own session start, and the
   // way an out-of-scope model is warned: to the user, not the model.
   if (modelFallbackMessage) ctx.ui.notify(modelFallbackMessage, "warning");
   // Before bindExtensions, so session_start handlers already see the wrapper.
-  installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
+  installCacheRetention(session, agentConfig?.cacheRetention);
 
   const baseSessionName = agentConfig?.name ?? type;
   session.setSessionName(
