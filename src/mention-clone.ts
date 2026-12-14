@@ -21,9 +21,8 @@
  * model is actually working from. A conversation with nothing in it yet clones
  * to nothing in it yet, which is the correct answer rather than a failure.
  *
- * Cloned from memory rather than from the session file, which cannot be relied
- * on: `SessionManager._persist` withholds every write until the first assistant
- * message lands, so a fork taken before then reads an empty file and throws.
+ * Clone from memory: a first mention can arrive before pi has written a
+ * conversation to disk, and an in-memory parent never has a session file.
  *
  * The system prompt cannot ride along in those entries. Pi rebuilds it from the
  * session's own options on every request and patches the difference over the
@@ -53,18 +52,16 @@
  * an invisible turn with the full toolset could do invisible work.
  */
 
-import type { Model } from "@earendil-works/pi-ai";
 import {
-  createAgentSession,
-  DefaultResourceLoader,
+  type AgentSession,
   type ExtensionContext,
   type ExtensionToolContext,
   getAgentDir,
   SessionManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
-import { runInChildSessionContext } from "./child-context.js";
+import { installCacheRetention } from "./cache-retention.js";
+import { createChildSession, loadChildResources } from "./child-context.js";
 import { agentMentionReminder } from "./mention.js";
 import { withoutSessionSections } from "./prompts.js";
 import type { SubagentType } from "./types.js";
@@ -128,12 +125,8 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
     },
   };
 
-  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let session: AgentSession | undefined;
   try {
-    // Pi 0.80.8 moved createAgentSession from modelRegistry to modelRuntime;
-    // agent-runner.ts carries the same shim for the same reason — pass both so
-    // the clone keeps the parent's providers across the supported range.
-    const parentModelRuntime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
     // Absent when the session has no level of its own; the clone then takes the
     // settings level, which is what a session that never ran `/think` is on.
     const thinkingLevel = ctx.thinkingLevel;
@@ -145,47 +138,28 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
     // after any prompt — so the parent's copies are removed instead. Extension
     // sections stay: the clone loads no extensions to render them again.
     const systemPrompt = withoutSessionSections(ctx.getSystemPrompt(), ctx.cwd);
-    const loader = new DefaultResourceLoader({
+    const loader = await loadChildResources({
       cwd: ctx.cwd,
       agentDir: getAgentDir(),
       noExtensions: true,
       noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      systemPromptOverride: (base: string | undefined) => systemPrompt || base,
-      appendSystemPromptOverride: () => [],
+      systemPromptOverride: (base) => systemPrompt || base,
     });
-    await runInChildSessionContext(() => loader.reload());
-    const created = await runInChildSessionContext(() =>
-      createAgentSession({
-        cwd: ctx.cwd,
-        // The parent's root-to-leaf path, which the clone projects itself:
-        // compaction applied, branch summaries substituted. Not `getEntries()`,
-        // whose last entry is not the leaf after `/tree` navigation. In memory,
-        // so nothing about the copy is persisted and the real session stays
-        // untouched.
-        sessionManager: SessionManager.inMemory(ctx.cwd, undefined, ctx.sessionManager.getBranch()),
-        resourceLoader: loader,
-        model: ctx.model as Model<never> | undefined,
-        ...(thinkingLevel && { thinkingLevel }),
-        modelRegistry: ctx.modelRegistry,
-        ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
-        // An allowlist naming exactly the clone's own tool. NOT `noTools:
-        // "all"`, whose doc comment ("start with no tools enabled") reads like
-        // it spares custom tools and does not: it resolves to an EMPTY
-        // allowlist, and `isAllowedTool` then drops every tool from the
-        // registry — the custom one included. The clone would be prompted with
-        // nothing to call, answer in prose, and every mention would fall
-        // through to the direct start with a warning. Same idiom as
-        // agent-runner's `tools: sessionTools` beside its nested `customTools`.
-        tools: [cloneAgentTool.name],
-        customTools: [cloneAgentTool],
-      } as Parameters<typeof createAgentSession>[0]),
-    );
+    const created = await createChildSession(ctx.modelRegistry, {
+      cwd: ctx.cwd,
+      // Only the active branch: after /tree navigation the last entry in
+      // getEntries() need not be the leaf. Pi applies compaction on projection.
+      sessionManager: SessionManager.inMemory(ctx.cwd, undefined, ctx.sessionManager.getBranch()),
+      resourceLoader: loader,
+      model: ctx.model,
+      thinkingLevel,
+      // noTools: "all" would also hide our custom tool, leaving the clone
+      // unable to start the agent.
+      tools: [cloneAgentTool.name],
+      customTools: [cloneAgentTool],
+    });
     session = created.session;
-    // No agent config here — the clone is a copy of the conversation, so only the setting applies.
-    installCacheRetention(session, getCacheRetention());
+    installCacheRetention(session);
 
     // User text first, reminder after — the order Claude Code's attachment
     // renderer produces, where the reminder trails the message it is about.
