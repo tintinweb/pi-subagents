@@ -21,7 +21,7 @@ export function setCacheRetention(v: CacheRetentionSetting): void { cacheRetenti
  * matching TTL. Install it before `bindExtensions`, so `session_start` handlers
  * already see the wrapped function. `inherit` installs nothing.
  */
-export function installCacheRetention(session: AgentSession, retention: CacheRetentionSetting): void {
+export function installCacheRetention(session: AgentSession, retention: CacheRetentionSetting = getCacheRetention()): void {
   if (retention === "inherit") return;
   const streamFunction = session.agent.streamFunction;
   session.agent.streamFunction = (model, context, options) =>

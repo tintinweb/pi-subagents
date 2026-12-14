@@ -17,8 +17,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Hoisted: vi.mock's factory is lifted above the imports, so it cannot close
 // over ordinary top-level consts.
-const { createAgentSession, inMemory, loaders } = vi.hoisted(() => ({
+const { createAgentSession, inMemory, loaders, reload } = vi.hoisted(() => ({
   createAgentSession: vi.fn(),
+  reload: vi.fn(),
   inMemory: vi.fn(),
   loaders: [] as any[],
 }));
@@ -30,7 +31,7 @@ vi.mock("@earendil-works/pi-coding-agent", async () => {
     createAgentSession,
     // Records its options; a real one would read the user's agent dir.
     DefaultResourceLoader: class {
-      reload = vi.fn(async () => {});
+      reload = reload;
       constructor(public options: any) {
         loaders.push(this);
       }
@@ -40,6 +41,7 @@ vi.mock("@earendil-works/pi-coding-agent", async () => {
 });
 
 import { setCacheRetention } from "../src/cache-retention.js";
+import { inChildSessionContext } from "../src/child-context.js";
 import { agentMentionReminder } from "../src/mention.js";
 import { runMentionClone } from "../src/mention-clone.js";
 
@@ -51,6 +53,7 @@ const BRANCH = [
 
 beforeEach(() => {
   createAgentSession.mockReset();
+  reload.mockReset();
   inMemory.mockReset();
   inMemory.mockReturnValue({ kind: "in-memory-session-manager" } as any);
   loaders.length = 0;
@@ -135,6 +138,19 @@ const opts = (over: Record<string, unknown> = {}) => ({
 }) as any;
 
 describe("cloning the conversation", () => {
+  it("marks resource loading and session creation as child work, not the prompt", async () => {
+    const child: Record<string, boolean> = {};
+    reload.mockImplementationOnce(async () => { child.reload = inChildSessionContext(); });
+    createAgentSession.mockImplementationOnce(async () => {
+      child.create = inChildSessionContext();
+      return { session: { prompt: async () => { child.prompt = inChildSessionContext(); } } };
+    });
+
+    await runMentionClone(opts());
+
+    expect(child).toEqual({ reload: true, create: true, prompt: false });
+  });
+
   it("carries the conversation's own entries, not a rendering of them", async () => {
     // The whole point: the copy reasons over what the main model can see. Pi
     // builds every request from the session manager, so that is where they go.
@@ -146,9 +162,7 @@ describe("cloning the conversation", () => {
   });
 
   it("takes the conversation from memory, never from the session file", async () => {
-    // SessionManager withholds every write until the first assistant message,
-    // so a file-based copy is empty for the whole of the first turn — which is
-    // exactly when someone types their first mention.
+    // A mention can be the very first input, before the session has a file.
     const o = opts();
     cloneSession(callsAgent());
 
