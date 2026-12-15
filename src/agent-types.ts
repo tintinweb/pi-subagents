@@ -154,7 +154,7 @@ export function resolveEnabledTypeIn(
 /** Outcome of resolving a caller-supplied `subagent_type` into a spawnable type. */
 export type SpawnTypeResolution =
   /** Spawn this type. `fellBackFrom` is set when it isn't what the caller asked for. */
-  | { ok: true; type: string; fellBackFrom?: string }
+  | { ok: true; type: string; fellBackFrom?: string; fork?: true }
   /** Refuse the spawn and return this message to the caller. */
   | { ok: false; message: string };
 
@@ -181,6 +181,9 @@ export function resolveSpawnTypeIn(
 
   const key = resolveEnabledTypeIn(registry, raw);
   if (key !== undefined) return { ok: true, type: key };
+  if (raw.toLowerCase() === "fork") {
+    return { ok: false, message: "The built-in fork is only available through the main Agent tool when defaults are enabled." };
+  }
 
   // A missing type follows the same policy as a wrong one rather than always
   // erroring: before this setting existed an empty type fell back like any
@@ -217,6 +220,19 @@ export function resolveSpawnTypeIn(
   // tier — is what `fallbackSubagent: none` is for, not something to close
   // under everyone silently.
   return { ok: true, type: "general-purpose", fellBackFrom: raw };
+}
+
+// A fork is a main-session capability, not a profile that nested agents, workflows,
+// RPC or a configured fallback can select. A user-defined profile still wins.
+export function hasBuiltinFork(): boolean {
+  return !disableDefaults && resolveKey("fork") === undefined;
+}
+
+export function resolveMainAgentType(requested: unknown): SpawnTypeResolution {
+  if (typeof requested === "string" && requested.trim().toLowerCase() === "fork" && hasBuiltinFork()) {
+    return { ok: true, type: "fork", fork: true };
+  }
+  return resolveSpawnType(requested);
 }
 
 /** Resolve a caller-supplied agent type against the process-wide registry. */
@@ -317,6 +333,10 @@ export function getConfig(type: string): {
       skills: config.skills,
       promptMode: config.promptMode,
     };
+  }
+
+  if (type === "fork" && hasBuiltinFork()) {
+    return { displayName: "fork", description: "Continue the parent conversation", builtinToolNames: [], extensions: true, skills: false, promptMode: "replace" };
   }
 
   // Fallback for unknown/disabled types — general-purpose config

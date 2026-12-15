@@ -21,12 +21,13 @@ import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, NOTIFICATION_MESSAGE_TYPE, reopenTarget, savedEntryAsNow } from "./agent-record-entry.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getSessionLayout, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setSessionLayout, steerAgent } from "./agent-runner.js";
-import { formatAgentTypeList, getAgentConfig, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, getToolDescriptionMode, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent, setToolDescriptionMode } from "./agent-types.js";
+import { formatAgentTypeList, getAgentConfig, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, getToolDescriptionMode, hasBuiltinFork, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveMainAgentType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent, setToolDescriptionMode } from "./agent-types.js";
 import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
 import { inChildSessionContext } from "./child-context.js";
 import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
+import { snapshotFork } from "./fork.js";
 import { GroupJoinManager } from "./group-join.js";
 import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from "./invocation-config.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
@@ -672,7 +673,7 @@ export default function (pi: ExtensionAPI) {
     // envelopes at the RPC boundary. Reload first so an agent file added mid
     // session is spawnable here too, not only through the Agent tool.
     reloadCustomAgents();
-    const dispatch = resolveSpawnType(type);
+    const dispatch = options?.fork ? resolveMainAgentType(type) : resolveSpawnType(type);
     if (!dispatch.ok) throw new Error(dispatch.message);
     // Every programmatic spawn lands here — cross-extension RPC, both `@handle`
     // mention paths, and the `Symbol.for("pi-subagents:manager")` registry — and
@@ -713,6 +714,7 @@ export default function (pi: ExtensionAPI) {
     // conversation. Only the mention dispatcher may set it, and only from a
     // path this extension itself recorded — never from anything a caller sent.
     delete safeOptions.resumeSessionFile;
+    delete safeOptions.fork;
     // Bypasses handle allocation, so a forged value would duplicate a live
     // agent's name and make `@handle` ambiguous. Same rule: dispatcher only.
     delete safeOptions.reclaim;
@@ -786,7 +788,7 @@ export default function (pi: ExtensionAPI) {
     });
 
     const agents = lostAgents.map((entry) => {
-      const reopen = reopenTarget(entry.type, entry.sessionFile, entry.worktreeLost);
+      const reopen = reopenTarget(entry.type, entry.sessionFile, entry.worktreeLost, entry.fork);
       // The `.output` transcript lives in the OS temp dir, so it is offered only
       // while it is still there. It is often all that is left of an agent that
       // cannot be resumed, and a cheaper look at progress than a resume.
@@ -1161,7 +1163,7 @@ export default function (pi: ExtensionAPI) {
       const target = `@${entry.alias ?? entry.handle}`;
 
       reloadCustomAgents();
-      const reopen = reopenTarget(entry.type, entry.sessionFile, entry.worktreeLost);
+      const reopen = reopenTarget(entry.type, entry.sessionFile, entry.worktreeLost, entry.fork);
       if (!reopen.ok) {
         // A session that is gone can only ever fail, so its row goes with it;
         // an unavailable agent stays, since re-enabling it makes the handle
@@ -1181,6 +1183,7 @@ export default function (pi: ExtensionAPI) {
           // id, so the id the model holds still names this continuation.
           reclaim: { id: entry.id, handle: entry.handle, alias: entry.alias },
           resumeSessionFile: entry.sessionFile,
+          fork: entry.fork ? snapshotFork(pi, ctx, true) : undefined,
           isBackground: true,
         });
         // The agent may still be starting — wait, so a startup failure lands in
@@ -1568,6 +1571,14 @@ export default function (pi: ExtensionAPI) {
     return normalizeMaxTurns(getAgentConfig(record.type)?.maxTurns ?? explicit ?? record.invocation?.maxTurns ?? getDefaultMaxTurns());
   }
 
+  // A live resume skips snapshotFork. Tighten the image policy if the parent
+  // enabled blocking since spawn, but never relax the child session's policy.
+  function restrictForkImages(record: AgentRecord) {
+    if (record.fork && pi.getSettings().images?.blockImages) {
+      record.session?.settingsManager.applyOverrides({ images: { blockImages: true } });
+    }
+  }
+
   /**
    * Launch a detached resume of an existing agent and wire everything a
    * re-running agent needs: transcript anchoring, activity tracking, join-mode
@@ -1615,6 +1626,7 @@ export default function (pi: ExtensionAPI) {
     // resume must behave the same. Passing it would abort this agent when
     // the parent turn is interrupted (user Esc), while agents started with
     // run_in_background in that same turn keep going.
+    restrictForkImages(existing);
     const record = await manager.resume(id, prompt, undefined, {
       isBackground: true,
       maxTurns: opts.maxTurns,
@@ -1748,8 +1760,11 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  const buildTypeListText = () => formatAgentTypeList(getAvailableTypes(), getAgentConfig, false);
-  const buildCompactTypeListText = () => formatAgentTypeList(getAvailableTypes(), getAgentConfig, true);
+  const forkDescription = () => hasBuiltinFork()
+    ? "\n- fork: Copy history with tool results, model, thinking, prompt and tool list. No parent-only filters or permission hooks. No delegation, cwd change, worktree or schedule."
+    : "";
+  const buildTypeListText = () => formatAgentTypeList(getAvailableTypes(), getAgentConfig, false) + forkDescription();
+  const buildCompactTypeListText = () => formatAgentTypeList(getAvailableTypes(), getAgentConfig, true) + forkDescription();
 
   // Apply persisted settings on startup and emit `subagents:settings_loaded`.
   // Global + project merged; missing → defaults; corrupt file emits a warning
@@ -1838,7 +1853,7 @@ ${buildCompactTypeListText()}
 Custom agents: .pi/agents/<name>.md (project) or ${getAgentDir()}/agents/<name>.md (global).
 
 Notes:
-- description: 3-5 words (shown in UI). Prompts must be self-contained — the agent has not seen this conversation.
+- description: 3-5 words (shown in UI). Give fresh agents self-contained prompts unless sharing context.
 - Parallel work: one message, multiple Agent calls — they run concurrently.
 - Subagents run in the background by default; you'll be notified when one completes. Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen while it runs. Never fabricate or predict a pending agent's results — if the user asks before the notification arrives, say it's still running.
 - The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
@@ -1866,17 +1881,17 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - Agents run in the background by default. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
 - **Foreground vs background**: Pass \`run_in_background: false\` only when your very next action depends on the agent's result and nothing else could usefully happen while it runs — e.g., a research agent whose finding gates the edit you're about to make. Otherwise let it run in the background (the default) — this includes fire-and-forget work, independent investigations, and anything where the user might hand you something else in the meantime. Wanting the result "next" is not enough on its own.
 - **Don't race**: after launching a background agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
-- Use resume with an agent ID to continue a previous agent's work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
+- Use resume with an agent ID to continue a previous agent's work. Unless sharing context, give a new agent a self-contained prompt with the relevant history.
 - Use steer_subagent to send mid-run messages to a running background agent.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 - Use model to specify a different model (as "provider/modelId", or fuzzy e.g. "haiku", "sonnet").
 - Use thinking to control extended thinking level.
-- Use inherit_context if the agent needs the parent conversation history.${isolationGuideline}${scheduleGuideline}
+- Use inherit_context for a text transcript without tool results.${isolationGuideline}${scheduleGuideline}
 
 ## Writing the prompt
 
-Brief the agent like a smart colleague who just walked into the room — it hasn't seen this conversation, doesn't know what you've tried, doesn't understand why this task matters.
+Brief the agent like a smart colleague who just walked into the room — unless you share context, it hasn't seen this conversation or what you've tried.
 - Explain what you're trying to accomplish and why.
 - Describe what you've already learned or ruled out.
 - Give enough context about the surrounding problem that the agent can make judgment calls rather than just following a narrow instruction.
@@ -1965,7 +1980,7 @@ Terse command-style prompts produce shallow, generic work.
         }),
       ),
       subagent_type: Type.String({
-        description: `The type of specialized agent to use. Available types: ${getAvailableTypes().join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
+        description: `The type of specialized agent to use. Available types: ${[...getAvailableTypes(), ...(hasBuiltinFork() ? ["fork"] : [])].join(", ")}. Custom agents from .pi/agents/*.md (project) or ${getAgentDir()}/agents/*.md (global) are also available.`,
       }),
       model: Type.Optional(
         Type.String({
@@ -2001,7 +2016,7 @@ Terse command-style prompts produce shallow, generic work.
       ),
       inherit_context: Type.Optional(
         Type.Boolean({
-          description: "If true, fork parent conversation into the agent. Default: false (fresh context).",
+          description: "If true, prepend a text transcript of the parent conversation without tool results. Default: false.",
         }),
       ),
       ...isolationParam(isWorktreeIsolationEnabled()),
@@ -2159,7 +2174,7 @@ Terse command-style prompts produce shallow, generic work.
         : undefined;
       let reopenOptions: { resumeSessionFile: string; reclaim: { id: string; handle?: string; alias?: string } } | undefined;
       if (saved !== undefined) {
-        const reopen = reopenTarget(saved.type, saved.sessionFile, saved.worktreeLost);
+        const reopen = reopenTarget(saved.type, saved.sessionFile, saved.worktreeLost, saved.fork);
         if (!reopen.ok) return textResult(`Agent "${saved.id}" cannot be resumed — ${reopen.reason}.`);
         reopenOptions = {
           resumeSessionFile: reopen.sessionFile,
@@ -2182,7 +2197,7 @@ Terse command-style prompts produce shallow, generic work.
       // background or scheduled call can't start running the wrong agent while
       // the caller is still unaware. `fallbackSubagent` decides whether an
       // unresolvable type falls back or fails closed.
-      const dispatch = resolveSpawnType(rawType);
+      const dispatch = resolveMainAgentType(rawType);
       // `resume` replays a stored session and ignores `subagent_type` entirely,
       // but the parameter is required by the schema — so gating it here would
       // make a live agent unresumable the moment its type is deleted, disabled,
@@ -2207,7 +2222,14 @@ Terse command-style prompts produce shallow, generic work.
       // Get agent config (if any)
       const customConfig = getAgentConfig(subagentType);
 
-      const resolvedConfig = resolveAgentInvocationConfig(customConfig, params, {
+      const isFork = dispatch.ok && dispatch.fork && !params.resume;
+      if (isFork && (!toolCallId || params.schedule || params.isolation === "worktree" || params.isolated || ("cwd" in params && params.cwd !== ctx.cwd))) {
+        return textResult("A fork requires the main Agent tool, in the same cwd, without schedule, isolated or worktree isolation.");
+      }
+      const fork = isFork ? snapshotFork(pi, ctx, !!reopenOptions) : undefined;
+      const resolvedConfig = resolveAgentInvocationConfig(customConfig, fork ? {
+        max_turns: params.max_turns, run_in_background: params.run_in_background,
+      } : params, {
         worktreeAllowed: isWorktreeIsolationEnabled(),
         defaultRunInBackground: getBackgroundByDefault(),
       });
@@ -2257,14 +2279,15 @@ Terse command-style prompts produce shallow, generic work.
         rec.outputFile = createOutputFilePath(ctx.cwd, agentId, ctx.sessionManager.getSessionId());
         // A reopened agent keeps its id, so this is the transcript its earlier
         // runs wrote: append to it, as a live resume does, never truncate it.
-        if (reopenOptions) ensureOutputFile(rec.outputFile);
+        if (reopenOptions || fork) ensureOutputFile(rec.outputFile);
         else writeInitialEntry(rec.outputFile, agentId, params.prompt, ctx.cwd);
       };
       // Where a reopened agent's transcript stream starts: past the turns the
       // reopened session already holds, so its new prompt is written once and
-      // the old turns are not written again. A spawn starts from its prompt.
+      // the old turns are not written again. A fork also starts after its snapshot,
+      // letting the stream write the new prompt, not the parent's first prompt.
       const transcriptAnchor = (session: AgentSession): number | undefined =>
-        reopenOptions ? session.messages.length : undefined;
+        reopenOptions || fork ? session.messages.length : undefined;
 
       // Unconditional, not "only when it differs from the parent": a thinking
       // level reads as a property of a model, and an agent that inherited the
@@ -2450,6 +2473,7 @@ Terse command-style prompts produce shallow, generic work.
         fleet.update();
         let record: AgentRecord | undefined;
         try {
+          restrictForkImages(existing);
           record = await manager.resume(params.resume, params.prompt, signal, {
             maxTurns: resumeMaxTurns,
             onTurnEnd: resumeCallbacks.onTurnEnd,
@@ -2530,6 +2554,7 @@ Terse command-style prompts produce shallow, generic work.
           invocation: agentInvocation,
           rootSessionId: ctx.sessionManager.getSessionId(),
           ...reopenOptions,
+          fork,
           ...bgCallbacks,
         });
 
@@ -2677,6 +2702,7 @@ Terse command-style prompts produce shallow, generic work.
           signal,
           rootSessionId: ctx.sessionManager.getSessionId(),
           ...reopenOptions,
+          fork,
           // Deliberately does NOT set fgId: that drives agentActivity, the
           // widget and the `finally` cleanup below, none of which should see an
           // agent that has no session and may never get one.
@@ -3782,7 +3808,7 @@ Terse command-style prompts produce shallow, generic work.
         {
           id: "disableDefaultAgents",
           label: "Disable defaults",
-          description: "Hide built-in agents (general-purpose, Explore, Plan) — custom agents are unaffected",
+          description: "Hide built-in agents (general-purpose, Explore, Plan, fork) — custom agents are unaffected",
           currentValue: isDefaultsDisabled() ? "on" : "off",
           values: ["on", "off"],
         },

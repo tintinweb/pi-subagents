@@ -81,7 +81,7 @@ export interface AgentConfig {
   allowedSubagents?: "all" | string[];
   systemPrompt: string;
   promptMode: "replace" | "append";
-  /** Default for spawn: fork parent conversation. undefined = caller decides. */
+  /** Default for spawn: prepend a text transcript without tool results. undefined = caller decides. */
   inheritContext?: boolean;
   /** Default for spawn: run in background. undefined = caller decides. */
   runInBackground?: boolean;
@@ -175,6 +175,7 @@ export interface AgentTombstone {
   alias?: string;
   id: string;
   type: SubagentType;
+  fork?: true;
   description: string;
   /** Always set — a record with no session file is never tombstoned. */
   sessionFile: string;
@@ -197,6 +198,8 @@ export type Pool = "background" | "foreground";
 export interface AgentRecord {
   id: string;
   type: SubagentType;
+  /** A built-in fork must never reopen as a user-defined agent of the same name. */
+  fork?: true;
   /**
    * Typeable name for the `@handle message` prompt mention, derived from the
    * agent type and numbered when siblings collide (`explore`, `explore-2`).
