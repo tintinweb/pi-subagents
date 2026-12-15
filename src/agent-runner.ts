@@ -28,6 +28,7 @@ import { buildParentContext, extractText } from "./context.js";
 import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
+import { type ForkSnapshot, forkExtension, forkStub, seedFork } from "./fork.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
@@ -513,6 +514,7 @@ export interface ToolActivity {
 }
 
 export interface RunOptions {
+  fork?: ForkSnapshot;
   /** ExtensionAPI instance — used for pi.exec() instead of execSync. */
   pi: ExtensionAPI;
   /** Manager-assigned id; suffixes session name to disambiguate parallel spawns (e.g. `Explore#a1b2c3d4`). */
@@ -659,26 +661,6 @@ export interface RunResult {
 }
 
 /**
- * Subscribe to a session and collect the last assistant message text.
- * Returns an object with a `getText()` getter and an `unsubscribe` function.
- */
-function collectResponseText(session: AgentSession) {
-  let text = "";
-  const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-    // message_start also fires for user and toolResult messages — resetting on
-    // those would wipe assistant text already collected. Reset only when a new
-    // ASSISTANT message begins, so getText() is the last assistant message's text.
-    if (event.type === "message_start" && event.message.role === "assistant") {
-      text = "";
-    }
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      text += event.assistantMessageEvent.delta;
-    }
-  });
-  return { getText: () => text, unsubscribe };
-}
-
-/**
  * Get the last non-empty assistant text produced during THIS invocation.
  * `startIndex` is the message count captured before the prompt, so the walk-back
  * never crosses into a previous turn: on a resume whose new turn failed empty,
@@ -709,11 +691,8 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
  *     land as a "completed" run with an empty result (the #144 symptom).
  * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
  * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
- * Bounded by `startIndex` (like the text fallback) so a resume that produced no
- * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
-function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
-  const msg = finalAssistant(session, startIndex);
+function finalTurnError(msg: AssistantMessage | undefined): string | undefined {
   if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
   if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
   if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
@@ -754,13 +733,12 @@ export interface ChildDrain {
 async function drainChildren(
   session: AgentSession,
   drain: ChildDrain | undefined,
-  run: { aborted: boolean },
+  run: { aborted: boolean; readonly failure: string | undefined },
   signal: AbortSignal | undefined,
-  startIndex: number,
   since: number,
 ): Promise<void> {
   if (!drain) return;
-  while (!run.aborted && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
+  while (!run.aborted && signal?.aborted !== true && run.failure === undefined) {
     const unread = drain.manager.settledChildren(drain.parentAgentId)
       .filter(r => !r.resultConsumed && r.startedAt >= since);
     if (unread.length > 0) {
@@ -810,9 +788,19 @@ type RunObserverOptions = Pick<RunOptions, "onTurnEnd" | "onTextDelta" | "onTool
 function observeRun(session: AgentSession, options: RunObserverOptions) {
   let turnCount = 0;
   let currentMessageText = "";
+  // Compaction can shrink the transcript below the starting index. Track this
+  // run's turns as they finish; only consult history if no assistant event arrived.
+  const startIndex = session.messages.length;
+  let lastAssistant: AssistantMessage | undefined;
+  let lastText = "";
   const run = {
     steered: false,
     aborted: false,
+    get finalAssistant() { return lastAssistant ?? finalAssistant(session, startIndex); },
+    get failure() { return finalTurnError(this.finalAssistant); },
+    get responseText() {
+      return currentMessageText.trim() || (lastAssistant ? lastText : getLastAssistantText(session, startIndex));
+    },
     unsubscribe: () => {},
   };
   run.unsubscribe = session.subscribe((event: AgentSessionEvent) => {
@@ -829,7 +817,8 @@ function observeRun(session: AgentSession, options: RunObserverOptions) {
         }
       }
     }
-    if (event.type === "message_start") {
+    // Tool results and queued users also emit message_start; neither resets the answer.
+    if (event.type === "message_start" && event.message.role === "assistant") {
       currentMessageText = "";
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -843,7 +832,9 @@ function observeRun(session: AgentSession, options: RunObserverOptions) {
       options.onToolActivity?.({ type: "end", toolName: event.toolName });
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
-      const u = (event.message as any).usage;
+      lastAssistant = event.message;
+      lastText = currentMessageText.trim() || extractText(event.message.content ?? []).trim() || lastText;
+      const u = event.message.usage;
       if (u) options.onAssistantUsage?.({
         input: u.input ?? 0,
         output: u.output ?? 0,
@@ -903,20 +894,15 @@ export async function runAgent(
   prompt: string,
   options: RunOptions,
 ): Promise<RunResult> {
+  const { fork } = options;
   const config = getConfig(type);
-  const agentConfig = getAgentConfig(type);
+  const agentConfig = fork ? undefined : getAgentConfig(type);
 
   // Resolve working directory: worktree override > parent cwd
-  const effectiveCwd = options.cwd ?? ctx.cwd;
+  const effectiveCwd = fork?.cwd ?? options.cwd ?? ctx.cwd;
   // Filesystem work happens in effectiveCwd; config discovery in configCwd.
   // They differ only for SpawnOptions.cwd spawns (config stays with the parent).
   const configCwd = options.configCwd ?? effectiveCwd;
-
-  const env = await detectEnv(options.pi, effectiveCwd);
-
-  // Get parent system prompt for append-mode agents, without the sections the
-  // child session renders itself (skills, cwd, extension sections).
-  const parentSystemPrompt = inheritableParentPrompt(ctx.getSystemPrompt(), ctx.cwd);
 
   // Build prompt extras (memory, skill preloading)
   const extras: PromptExtras = {};
@@ -927,11 +913,11 @@ export async function runAgent(
   // and the agent file's value must hold on every path.
   const isolated = agentConfig?.isolated ?? options.isolated;
   // Resolve extensions/skills: isolated overrides to false
-  const extensions = isolated ? false : config.extensions;
+  const extensions = fork ? true : isolated ? false : config.extensions;
   // Nulling excludes under isolated also suppresses the orphaned-exclude warning —
   // isolation is an intentional override, not a misconfiguration.
-  const excludeExtensions = isolated ? undefined : config.excludeExtensions;
-  const skills = isolated ? false : config.skills;
+  const excludeExtensions = fork || isolated ? undefined : config.excludeExtensions;
+  const skills = fork || isolated ? false : config.skills;
 
   // Skill preloading: when skills is string[], preload their content into prompt
   if (Array.isArray(skills)) {
@@ -1004,16 +990,15 @@ export async function runAgent(
     extras.delegationGuideline = true;
   }
 
-  // Build system prompt from agent config
   let systemPrompt: string;
-  if (agentConfig) {
-    systemPrompt = buildAgentPrompt(agentConfig, effectiveCwd, env, parentSystemPrompt, extras);
+  if (fork) {
+    systemPrompt = fork.systemPrompt;
   } else {
-    // Unknown type fallback: spread the canonical general-purpose config (defensive —
-    // unreachable in practice since index.ts resolves unknown types before calling runAgent).
-    const fallback = DEFAULT_AGENTS.get("general-purpose");
-    if (!fallback) throw new Error(`No fallback config available for unknown type "${type}"`);
-    systemPrompt = buildAgentPrompt({ ...fallback, name: type }, effectiveCwd, env, parentSystemPrompt, extras);
+    const env = await detectEnv(options.pi, effectiveCwd);
+    const parentSystemPrompt = inheritableParentPrompt(ctx.getSystemPrompt(), ctx.cwd);
+    const profile = agentConfig ?? DEFAULT_AGENTS.get("general-purpose");
+    if (!profile) throw new Error(`No fallback config available for unknown type "${type}"`);
+    systemPrompt = buildAgentPrompt(agentConfig ?? { ...profile, name: type }, effectiveCwd, env, parentSystemPrompt, extras);
   }
 
   // When skills is string[], we've already preloaded them into the prompt.
@@ -1116,6 +1101,7 @@ export async function runAgent(
       { name: "mcp", factory: createMcpExtension(), builtin: true, replaceable: true },
       // Under `noExtensions` the static allowlist gates the registry itself.
       ...(noExtensions ? [] : [scopeGateExtension(nestedCallGate)]),
+      ...(fork ? [forkExtension(fork, EXCLUDED_TOOL_NAMES)] : []),
     ],
     // Mirrors pi's CLI: `--no-mcp` keeps MCP out of subagents too, and `--no-extensions`
     // keeps all the built-ins out. Discovered extensions still follow `extensions:`.
@@ -1218,7 +1204,7 @@ export async function runAgent(
   const reopening = options.resumeSessionFile !== undefined;
 
   // Resolve model: explicit option > (reopen: the session's own) > config.model > parent model
-  const model = options.model ?? (reopening ? undefined : resolveDefaultModel(
+  const model = fork ? fork.model : options.model ?? (reopening ? undefined : resolveDefaultModel(
     ctx.model, ctx.modelRegistry, agentConfig?.model,
   ));
 
@@ -1226,7 +1212,7 @@ export async function runAgent(
   // Without the parent step, an unset level falls through to pi's
   // defaultThinkingLevel (e.g. "max") instead of matching the spawning session.
   // Same idiom as mention-clone.ts.
-  const thinkingLevel = options.thinkingLevel ?? (reopening ? undefined : agentConfig?.thinking ?? ctx.thinkingLevel);
+  const thinkingLevel = fork ? fork.thinkingLevel : options.thinkingLevel ?? (reopening ? undefined : agentConfig?.thinking ?? ctx.thinkingLevel);
 
   // The `agent({ schema })` contract: this child reports its answer by calling
   // StructuredOutput, and `structuredJson` below is what the caller reads. The
@@ -1315,7 +1301,9 @@ export async function runAgent(
 
   let sessionTools: string[] | undefined;
   let sessionExcludeTools: string[] | undefined;
-  if (noExtensions) {
+  if (fork) {
+    sessionTools = fork.tools.map(t => t.name);
+  } else if (noExtensions) {
     // Strict allowlist: built-ins the agent asked for, plus any opt-in nested
     // tools (whose names would otherwise be dropped as EXCLUDED_TOOL_NAMES).
     sessionTools = [
@@ -1355,33 +1343,32 @@ export async function runAgent(
   // which `rememberAgents` supplies for top-level agents only. Same precedence
   // as `outputTranscript`.
   const persistSession = agentConfig?.persistSession ?? (options.nested ? false : rememberAgents);
-  const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  const parentSessionFile = fork ? fork.parentSessionFile : ctx.sessionManager?.getSessionFile?.();
   // `per-parent`: a folder named after the spawning session, beside its file.
   // A parent with no file (`--no-session`, a bare ctx) has nowhere to nest it,
   // so its children stay where pi would put them, as with `flat`.
-  const parentSessionId = ctx.sessionManager?.getSessionId?.();
+  const parentSessionId = fork ? fork.parentSessionId : ctx.sessionManager?.getSessionId?.();
   const childSessionDir = configuredSessionDir
     ?? (sessionLayout === "per-parent" && parentSessionFile && parentSessionId
       ? join(dirname(parentSessionFile), parentSessionId)
       : defaultSessionDir);
-  const sessionManager = options.resumeSessionFile
-    // Reopening an existing conversation: the file already carries its own
-    // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters where the copy goes when another
-    // parent resumes it, and for a later /new or /branch off it.
-    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
-    : persistSession
-      ? SessionManager.create(effectiveCwd, childSessionDir, {
-          // Optional metadata: `flat` children nest under their spawner in
-          // `/resume`, and a resume compares it to tell whose child it is
-          // (reopenSession). Until `rememberAgents` this ran solely for the rare
-          // `persist_session: true` agent; now it runs for every spawn, so a
-          // context without a session manager (a bare programmatic ctx) must
-          // still persist rather than take the whole spawn down.
-          parentSession: parentSessionFile,
-        })
-      : SessionManager.inMemory(effectiveCwd);
+  let sessionManager: SessionManager;
+  if (options.resumeSessionFile) {
+    sessionManager = reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir);
+  } else if (fork?.branch) {
+    // A parent without a file must never leak its conversation to a persisted child.
+    sessionManager = seedFork(effectiveCwd, childSessionDir, persistSession ? parentSessionFile : undefined, fork.branch);
+  } else if (persistSession) {
+    // Flat children nest under the parent in /resume. A reopen also uses this
+    // header to tell when the parent has itself been forked.
+    sessionManager = SessionManager.create(effectiveCwd, childSessionDir, { parentSession: parentSessionFile });
+  } else {
+    sessionManager = SessionManager.inMemory(effectiveCwd);
+  }
 
+  // Resource loading reloads settings from disk. Apply the parent's stricter
+  // in-memory policy afterwards, without changing the user's settings file.
+  if (fork?.blockImages) sessionSettingsManager.applyOverrides({ images: { blockImages: true } });
   const { session, modelFallbackMessage } = await createChildSession(ctx.modelRegistry, {
     cwd: effectiveCwd,
     agentDir,
@@ -1391,7 +1378,9 @@ export async function runAgent(
     thinkingLevel,
     tools: sessionTools,
     ...(sessionExcludeTools && { excludeTools: sessionExcludeTools }),
-    customTools: [...nestedTools, ...structuredTools],
+    customTools: fork
+      ? fork.tools.filter(t => EXCLUDED_TOOL_NAMES.includes(t.name)).map(forkStub)
+      : [...nestedTools, ...structuredTools],
     resourceLoader: loader,
   });
   // Pi could not use the model the reopened conversation recorded and fell back
@@ -1399,7 +1388,7 @@ export async function runAgent(
   // way an out-of-scope model is warned: to the user, not the model.
   if (modelFallbackMessage) ctx.ui.notify(modelFallbackMessage, "warning");
   // Before bindExtensions, so session_start handlers already see the wrapper.
-  installCacheRetention(session, agentConfig?.cacheRetention);
+  installCacheRetention(session, agentConfig?.cacheRetention, fork?.parentSessionId);
 
   const baseSessionName = agentConfig?.name ?? type;
   session.setSessionName(
@@ -1428,7 +1417,11 @@ export async function runAgent(
   // (we can't deny the name of a tool that hasn't registered yet). Both are
   // handled below by re-deriving scope from the loader's live extension maps —
   // `registerTool` writes into those same maps, so late arrivals are judged too.
-  if (!noExtensions) {
+  if (fork) {
+    const allowed = new Set(sessionTools);
+    nestedCallGate.allows = name => allowed.has(name);
+    session.setActiveToolsByName(fork.active);
+  } else if (!noExtensions) {
     installExtensionToolScope(session, {
       loader,
       toolNames,
@@ -1445,23 +1438,19 @@ export async function runAgent(
 
   const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(type, options.maxTurns) });
 
-  const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
   // Build the effective prompt: optionally prepend parent context. Only for a
   // fresh conversation — a reopened one already holds its history, and a live
   // resume never re-sends the parent's either.
   let effectivePrompt = prompt;
-  if (options.inheritContext && !options.resumeSessionFile) {
+  if (!fork && options.inheritContext && !options.resumeSessionFile) {
     const parentContext = buildParentContext(ctx);
     if (parentContext) {
       effectivePrompt = parentContext + prompt;
     }
   }
 
-  // Boundary for the history fallback: only assistant text produced from here
-  // on counts as this run's output (a fresh session, so usually 0).
-  const startLen = session.messages.length;
   let structuredRetried = false;
   try {
     // A signal that fired before this point never calls the listener above, and
@@ -1475,7 +1464,7 @@ export async function runAgent(
     await drainChildren(
       session,
       nestedTools && nestedRuntime ? { manager: nestedRuntime.manager, parentAgentId: nestedRuntime.parentAgentId } : undefined,
-      run, options.signal, startLen, 0, // a fresh agent: every child is this run's
+      run, options.signal, 0, // a fresh agent: every child is this run's
     );
 
     // One more prompt when a schema was asked for and nothing usable came back
@@ -1486,17 +1475,15 @@ export async function runAgent(
     // asked again: the retry would override the abort.
     if (structuredCapture !== undefined && structuredCapture.json === undefined
       && !run.aborted && options.signal?.aborted !== true
-      && finalAssistant(session, startLen)?.stopReason !== "aborted") {
+      && run.finalAssistant?.stopReason !== "aborted") {
       structuredRetried = true;
       await session.prompt(structuredRetryPrompt(structuredCapture));
     }
   } finally {
     run.unsubscribe();
-    collector.unsubscribe();
     cleanupAbort();
   }
 
-  const responseText = collector.getText().trim() || getLastAssistantText(session, startLen);
   // A child asked for structured output that never gave any has failed, however
   // articulate its prose was. Reported through `failure` so it travels the same
   // path as a provider error rather than arriving as a successful empty answer.
@@ -1506,11 +1493,11 @@ export async function runAgent(
       : "The agent did not report its answer through StructuredOutput."
     : undefined;
   return {
-    responseText,
+    responseText: run.responseText,
     session,
     aborted: run.aborted,
     steered: run.steered,
-    failure: finalTurnError(session, startLen) ?? structuredFailure,
+    failure: run.failure ?? structuredFailure,
     ...(structuredCapture?.json !== undefined ? { structuredJson: structuredCapture.json } : {}),
     ...(structuredRetried ? { structuredRetried } : {}),
   };
@@ -1532,28 +1519,22 @@ export async function resumeAgent(
     children?: ChildDrain;
   },
 ): Promise<{ text: string; failure?: string } & Pick<RunResult, "aborted" | "steered">> {
-  // Boundary for the history fallback: the session already holds prior turns,
-  // so only assistant text produced by THIS resume prompt counts as its output
-  // — a failed resume must not surface the previous turn's answer (#144).
-  const startLen = session.messages.length;
   const startedAt = Date.now();
-  const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
   const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(options.type, options.maxTurns) });
 
   try {
     // Already aborted: not prompted, as in `runAgent`.
     if (options.signal?.aborted !== true) await session.prompt(prompt);
-    await drainChildren(session, options.children, run, options.signal, startLen, startedAt);
+    await drainChildren(session, options.children, run, options.signal, startedAt);
   } finally {
-    collector.unsubscribe();
     run.unsubscribe();
     cleanupAbort();
   }
 
   return {
-    text: collector.getText().trim() || getLastAssistantText(session, startLen),
-    failure: finalTurnError(session, startLen),
+    text: run.responseText,
+    failure: run.failure,
     aborted: run.aborted,
     steered: run.steered,
   };

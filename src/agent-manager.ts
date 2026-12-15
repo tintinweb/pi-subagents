@@ -23,7 +23,7 @@ import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type AgentRecordEntryData, worktreeLost } from "./agent-record-entry.js";
-import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
+import { type RunOptions, resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
@@ -191,6 +191,7 @@ interface SpawnArgs {
 
 interface SpawnOptions {
   description: string;
+  fork?: RunOptions["fork"];
   /**
    * Optional memorable name for this instance, becoming a second handle
    * (`@auth-audit`) alongside the type-derived one. Slugged, not validated —
@@ -611,6 +612,9 @@ export class AgentManager {
     // call, not minutes later at drain. Throw (not warn): programmatic callers
     // can fix and retry; the RPC layer converts throws into error envelopes.
     assertValidSpawnCwd(options.cwd);
+    if (options.fork && (!isTopLevelAgent(options) || options.cwd !== undefined || options.isolation === "worktree")) {
+      throw new Error("A fork must run in the main session's working directory and cannot be nested.");
+    }
 
     // Nested fan-out is capped by refusing, not queueing: a nested child cannot
     // queue — its parent waits on it while holding a slot — so refusing is the
@@ -642,6 +646,7 @@ export class AgentManager {
     const record: AgentRecord = {
       id,
       type,
+      fork: options.fork ? true : undefined,
       // Owned children — nested, or a workflow's — are filtered out of every
       // top-level surface, so no handle: nothing can address them and they must
       // not consume a name a top-level sibling could otherwise take.
@@ -884,7 +889,7 @@ export class AgentManager {
     // A reopen never gets a worktree, as in Claude Code: a fresh copy of HEAD
     // would not hold the earlier run's edits, and a reopen whose old worktree
     // held any is refused before it gets here (`reopenTarget`).
-    const isolation = options.resumeSessionFile !== undefined
+    const isolation = options.fork || options.resumeSessionFile !== undefined
       ? undefined
       : options.workflowId !== undefined
         ? options.isolation
@@ -948,6 +953,7 @@ export class AgentManager {
       disallowedTools: options.disallowedTools,
       contextFiles: this.mainContextFiles,
       resumeSessionFile: options.resumeSessionFile,
+      fork: options.fork,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
       // Worktree wins for the working dir (the agent must run in the copy —
@@ -1818,6 +1824,7 @@ export class AgentManager {
       alias: record.alias,
       id: record.id,
       type: record.type,
+      fork: record.fork,
       description: record.description,
       sessionFile: record.sessionFile,
       completedAt: record.completedAt ?? Date.now(),
@@ -1851,6 +1858,7 @@ export class AgentManager {
         alias: entry.alias,
         id: entry.id,
         type: entry.type,
+        fork: entry.fork,
         description: entry.description,
         sessionFile: entry.sessionFile as string,
         completedAt: at,
