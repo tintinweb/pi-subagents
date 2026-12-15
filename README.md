@@ -69,7 +69,7 @@ https://github.com/user-attachments/assets/8685261b-9338-4fea-8dfe-1c590d5df543
 - **Graceful turn limits** — agents get a "wrap up" warning before hard abort, producing clean partial results instead of cut-off output
 - **Case-insensitive agent types** — `"explore"`, `"Explore"`, `"EXPLORE"` all work. A type that doesn't resolve to exactly one *enabled* agent — unknown, disabled, or ambiguous between two agents differing only by case — falls back to general-purpose with a note, or is refused outright under [`fallbackSubagent: none`](#persistent-settings)
 - **Fuzzy model selection** — specify models by name (`"haiku"`, `"sonnet"`) instead of full IDs, with automatic filtering to only available/configured models
-- **Context inheritance** — optionally fork the parent conversation into a sub-agent so it knows what's been discussed
+- **Context inheritance** — `inherit_context` gives an agent a text transcript without tool results. Use [`fork`](#fork) to continue the conversation with tool results on the parent model.
 - **Persistent agent memory** — three scopes (project, local, user) with automatic read-only fallback for agents without write tools
 - **Git worktree isolation** — run agents in isolated repo copies; changes auto-committed to branches on completion
 - **Skill preloading** — inject named skills into agent system prompts, discovered from `.pi/skills/`, `.agents/skills/`, and global locations (Pi-standard `<name>/SKILL.md` directory layout supported)
@@ -156,7 +156,7 @@ Schedules are **session-scoped**: they reset on `/new` and restore on `/resume`.
 **Disable the feature entirely**: `/agents → Settings → Scheduling → disabled` removes `schedule` from the `Agent` tool spec (no LLM-context cost), hides the menu entry, and stops any active scheduler. The schema-level removal takes effect on the next pi session; the runtime kill is immediate. Re-enable from the same menu.
 
 Restrictions:
-- `schedule` cannot be combined with `inherit_context` (no parent conversation exists at fire time) or `resume` (schedules create fresh agents).
+- `schedule` cannot be combined with `fork` or `inherit_context` (no parent conversation exists at fire time) or `resume` (schedules create fresh agents).
 - `run_in_background: false` is refused — scheduled jobs always run in the background. Omitting it, or passing `true`, is fine.
 - Scheduled fires bypass the `maxConcurrent` queue so a 5-minute interval cannot be deferred behind long-running manual agents.
 - **Headless `pi -p` doesn't wait for scheduled fires that haven't happened yet.** A scheduled agent already running when the turn ends is waited for like any other [background work](#headless-mode-pi--p).
@@ -324,6 +324,28 @@ The `general-purpose` agent is a **parent twin** — it receives the parent's sy
 
 Default agents can be **ejected** (`/agents` → select agent → Eject) to export them as `.md` files for customization, **overridden** by creating a `.md` file with the same name (e.g. `.pi/agents/general-purpose.md`), or **disabled** per-project with `enabled: false` frontmatter. To run Explore on a cheaper model, eject it and add `model:` (e.g. `model: anthropic/claude-haiku-4-5`); a pinned model resolves through any provider with a key, not just the session's.
 
+### Fork
+
+Use `fork` when the next task needs evidence the parent already gathered, such as a file it read or a test run. To brief a different model or a restricted agent, use `inherit_context` instead.
+
+```js
+Agent({ subagent_type: "fork", description: "Explain the failure", prompt: "Use the test output above. Do not rerun the tests." })
+```
+
+The main `Agent` tool snapshots the active branch before queueing. The fork starts from the session's recorded messages, including tool calls and results. Pi applies any recorded compaction when building the model context. Calls still pending in the spawning turn get placeholder results before the new task. The parent and fork then proceed independently in the **same working directory**.
+
+**Privacy and permissions:** A fork copies session entries, not the filtered request sent to the parent model. It loads its own extensions. A `context` filter or `tool_call` veto registered only in the parent host does not carry over. If you rely on those controls, load them in both sessions or disable the built-in fork. Otherwise the fork can send messages the parent filtered out or execute a call the parent would have blocked.
+
+If the parent blocks images (`images.blockImages`) at spawn or resume, the fork also blocks them in model requests. This does not remove images from saved session files.
+
+- The fork takes the parent's system prompt, model, thinking level and active tool declarations. It ignores `model`, `thinking` and `inherit_context` overrides. You can set `max_turns`, `run_in_background`, `description` and `name` as usual.
+- Delegation tools and tools available only in the parent host keep their declarations but refuse calls. The fork cannot delegate, use `isolated: true`, switch directories or use a worktree. Nested agents, workflows, RPC, schedules and fresh mentions cannot start a fork.
+- With [`rememberAgents`](#persistent-settings) on and a persisted parent, a **separate session file includes the parent branch and its tool results**, following `sessionLayout`. Otherwise the fork stays in memory, including under `--no-session`. The optional `.output` transcript and reported subagent usage cover only the fork's own work.
+- `resume` and [`@handle`](#agent-mentions) continue the fork, without copying the parent's later turns. After eviction, a saved fork reopens with the current parent's prompt and tools and its own saved model and thinking level.
+- A custom agent named `fork` takes precedence and runs as an ordinary profile. To disable just the built-in, use a `fork.md` with `enabled: false`. The built-in isn't an ejectable profile or a fallback target.
+
+The fork keeps its own session ID and `prompt_cache_key`. On direct OpenAI Responses requests, it uses the parent’s session ID for the default `session-id` header so the shared prefix can hit the parent’s cache. This requires pi-ai 1.5.1 or later and does not guarantee a hit. It leaves custom routing, proxies, Codex WebSockets and requests with [`cacheRetention`](#persistent-settings) set to `none` alone.
+
 ## Custom Agents
 
 Define custom agent types by creating `.md` files. The frontmatter `name:` is the `subagent_type` and dispatch identity, falling back to the filename when absent; `display_name` only changes the UI label. Claiming a default agent's name overrides it.
@@ -394,7 +416,7 @@ All fields are optional — sensible defaults for everything.
 | `session_dir` | pi default | Optional session directory when `persist_session: true`; omitted follows [`sessionLayout`](#persistent-settings). When set, every session of this agent goes directly into this directory, with no per-parent folder; relative paths resolve from the agent cwd |
 | `allowed_subagents` | none | Opt in to scoped nested `Agent`, `get_subagent_result`, and `steer_subagent` tools. Omitted / empty / `none` / `false` = no nesting; `all` (or `"*"` / `true`) = any enabled agent; comma-separated list = only those agent types |
 | `prompt_mode` | `replace` | `replace`: body is the full system prompt (no AGENTS.md / CLAUDE.md inheritance). `append`: body appended to parent's prompt (agent acts as a "parent twin" — inherits parent's AGENTS.md / CLAUDE.md) |
-| `inherit_context` | `false` | Fork parent conversation into agent |
+| `inherit_context` | `false` | Prepend a text transcript of the parent conversation without tool results |
 | `run_in_background` | — | Pin this agent to background (`true`) or foreground (`false`). Omit to follow `backgroundByDefault` |
 | `isolated` | `false` | Hermetic specialist mode: forces `extensions: false` + `skills: false` + drops `ext:` selectors. Only built-in tools. Distinct from `isolation: worktree` (filesystem) |
 | `enabled` | `true` | Set to `false` to disable an agent (useful for hiding a default agent per-project) |
@@ -549,7 +571,7 @@ Launch a sub-agent.
 | `resume` | string | no | Agent ID to resume a previous session. The resumed run gets a fresh `max_turns` budget. The agent keeps its own type, model and thinking level; only `prompt`, `max_turns` and `run_in_background` apply. Works after the agent's record is evicted (about ten minutes after it finishes) or lost to a reload, and for a background agent that was still running when pi crashed, quit, reloaded or switched sessions; the next session reports such an agent to the model once, with the next message you send, and nothing restarts on its own. In each case the agent is reopened from its saved session under the same id, with its type's current prompt and tools, on the model and thinking level that session recorded, and never in a new worktree. If that model can no longer be used, pi falls back to its default model and warns. Refused, with the reason, when the session was never saved, its file is gone, or it ran in a worktree that held changes (the worktree was removed when the agent finished, and its changes are on the branch named in the result) |
 | `isolated` | boolean | no | No extension/MCP tools |
 | `isolation` | `"off"` \| `"worktree"` | no | `worktree` runs in an isolated git worktree; `off` (the default) does not. Absent from the schema entirely when `worktreeIsolation: false` |
-| `inherit_context` | boolean | no | Fork parent conversation into agent |
+| `inherit_context` | boolean | no | Prepend a text transcript without tool results. For the full conversation, use [`fork`](#fork) instead |
 
 ### `SubagentWorkflow`
 
@@ -807,7 +829,7 @@ A row whose value comes from a settings file is tagged with that file (`project`
 
 **Package agents / package workflows** (`packageAgents` and `packageWorkflows`, both default `true`): whether agents and workflow scripts declared by installed pi packages are loaded, and from which packages. `true` admits every declaring package, `false` none, and a list admits only the packages it names — matched case-insensitively against the unscoped short name (`@acme/tools` → `tools`), the full package name, or the settings source string. The two are separate so package agents can be accepted while package workflow scripts are refused; an agent is markdown handed to a model, a workflow is `.js` this extension executes. Toggle both from `/agents → Settings`; an allowlist is hand-written in `subagents.json`, and toggling the row replaces it (the toast names what it replaced). See [Shipping agents in a pi package](#shipping-agents-in-a-pi-package).
 
-**Disable defaults** (`disableDefaultAgents`, default `false`): when on, the three built-in agents (general-purpose, Explore, Plan) are not registered — only your project/global custom agents are advertised and spawnable. User-defined agents are unaffected, including ones that override a default by name. The Agent tool's type list updates on the next pi session (the tool schema is registered at startup).
+**Disable defaults** (`disableDefaultAgents`, default `false`): when on, the three default profiles (general-purpose, Explore, Plan) and the built-in `fork` are unavailable — only your project/global custom agents are advertised and spawnable. User-defined agents are unaffected, including ones that override a default by name. The Agent tool's type list updates on the next pi session (the tool schema is registered at startup).
 
 **Agent mentions** (`agentMentions`, default `"model"`): whether [`@handle message`](#agent-mentions) at the prompt addresses that subagent instead of the main model — messaging, resuming or starting it — and whether `@` offers agents alongside pi's file completion. `"model"` and `"direct"` differ only in [who starts an agent that isn't running](#starting-a-new-agent): an off-screen clone of this conversation, via a `<system-reminder>` and a real `Agent` call, or this extension, immediately and with no model call. Messaging and resuming are direct in both. `"off"` gates all three actions plus the suggestion list, so `@` means only "attach a file" again and every `@…` prompt reaches the main model verbatim. Toggle via `/agents → Settings → Agent mentions`; applied live. The booleans this setting used to take are still read — `true` as `"model"`, `false` as `"off"`.
 
@@ -815,7 +837,7 @@ A row whose value comes from a settings file is tagged with that file (`project`
 
 **Remember agents** (`rememberAgents`, default `true`): whether subagents persist their pi session, which is what lets [`@handle`](#agent-mentions), `Agent({ resume })` and a workflow's `resume` reopen an agent's conversation after its in-memory record has been evicted. With the default, top-level subagents write a session file; `sessionLayout` decides where. Agents spawned by another agent are excluded — they get no handle, so nothing could reopen their transcript. A custom agent's `persist_session` frontmatter overrides this per agent, in both directions. Toggle via `/agents → Settings → Remember agents`; with it off, handles expire with their record (roughly ten minutes past completion) and `@explore` then starts a fresh agent rather than resuming — the behaviour before this setting existed — and a later `resume` is refused because nothing was saved. When pi's `/fork` or `/clone` copies a session, resuming one of its agents from the copy forks that agent's session too, so the two parents never write into one file. That agent's `.output` transcript in the copy starts at the resume.
 
-**Subagent session layout** (`sessionLayout`, default `per-parent`): where a persisted subagent's session file goes. `per-parent` saves it in a folder named after the session that spawned it, beside that session's file (`<sessions dir>/<parent-session-id>/`). pi reads its sessions folder one level deep, so `pi --continue`, `/resume` and `pi --session <id>` see only your own conversations; open a subagent's session with `pi --session <path>`. To find one, list that folder: files are named `<creation-timestamp>_<session-id>.jsonl`, `ls -t` puts the most recently written first, and each file's first user message holds the prompt the agent was given (after the parent's conversation, for `inherit_context` agents). Deleting a conversation in `/resume` leaves its folder, which you can delete by hand. `flat` saves it in pi's own session folder for the agent's cwd, as before: normally beside the spawning session, where `/resume` lists it nested under its parent and, after a crash, `pi --continue` may open it instead of your conversation. A subagent in a worktree, or under `pi --session-dir`, lands in pi's default folder for its cwd instead. An agent's `session_dir` frontmatter wins over both. Sessions saved before the setting existed stay where they are. A spawning session without a file (`--no-session`) leaves its subagents where pi would put them.
+**Subagent session layout** (`sessionLayout`, default `per-parent`): where a persisted subagent's session file goes. `per-parent` saves it in a folder named after the session that spawned it, beside that session's file (`<sessions dir>/<parent-session-id>/`). pi reads its sessions folder one level deep, so `pi --continue`, `/resume` and `pi --session <id>` see only your own conversations; open a subagent's session with `pi --session <path>`. To find one, list that folder: files are named `<creation-timestamp>_<session-id>.jsonl`, `ls -t` puts the most recently written first, and outside of forks, each file's first user message holds the prompt the agent was given (after the parent's conversation, for `inherit_context` agents). Deleting a conversation in `/resume` leaves its folder, which you can delete by hand. `flat` saves it in pi's own session folder for the agent's cwd, as before: normally beside the spawning session, where `/resume` lists it nested under its parent and, after a crash, `pi --continue` may open it instead of your conversation. A subagent in a worktree, or under `pi --session-dir`, lands in pi's default folder for its cwd instead. An agent's `session_dir` frontmatter wins over both. Sessions saved before the setting existed stay where they are. A spawning session without a file (`--no-session`) leaves ordinary subagents where pi would put them. A [fork](#fork) stays in memory.
 
 **Prompt cache retention** (`cacheRetention`, default `inherit`): the prompt cache tier subagent model calls request. `short` and `long` are pi's tiers: on Anthropic 5 minutes and 1 hour, on direct OpenAI in-memory and 24 hours; other providers map or ignore them. `none` turns prompt caching off for the subagent's calls. `inherit` leaves pi's default in charge, including `PI_CACHE_RETENTION`. Use `short` to stop short-lived subagents paying Anthropic's 1-hour cache-write rate when the main session runs with `PI_CACHE_RETENTION=long`; the main session is unaffected. A custom agent's `cache_retention` frontmatter overrides it per agent, and a request that sets its own retention keeps it (pi sends compaction uncached). Toggle via `/agents → Settings → Prompt cache retention`; applies to agents started after the change.
 
@@ -1278,7 +1300,7 @@ src/
 
   # Execution
   agent-runner.ts     # Session creation, execution, graceful max_turns, steer/resume
-  cache-retention.ts  # Prompt cache retention setting and the per-session stream wrapper
+  cache-retention.ts  # Per-session prompt cache retention and OpenAI fork affinity
   agent-manager.ts    # Agent lifecycle, concurrency queue, completion notifications
   nested-tools.ts     # Delegation tools handed to subagents (nested spawn/collect/steer)
   child-context.ts    # AsyncLocalStorage flag marking work done for a child session
@@ -1313,6 +1335,7 @@ src/
   worktree.ts         # Git worktree isolation (create, cleanup, prune)
   prompts.ts          # Config-driven system prompt builder
   context.ts          # Parent conversation context for inherit_context
+  fork.ts             # Active branch snapshot, pending calls and fork tool declarations
   settings.ts         # Persistent settings (~/.pi/agent/subagents.json + .pi/subagents.json)
   env.ts              # Environment detection (git, platform)
 

@@ -22,7 +22,7 @@
 
 import { existsSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveSpawnType } from "./agent-types.js";
+import { resolveMainAgentType, resolveSpawnType } from "./agent-types.js";
 import type { AgentRecord, SubagentType } from "./types.js";
 
 /** `customType` of the session entry a finished top-level agent appends. */
@@ -32,6 +32,7 @@ export const AGENT_RECORD_ENTRY_TYPE = "subagents:record";
 export interface AgentRecordEntryData {
   id: string;
   type: AgentRecord["type"];
+  fork?: true;
   description: string;
   status: AgentRecord["status"];
   result?: string;
@@ -81,6 +82,7 @@ export function agentRecordEntryData(record: AgentRecord): AgentRecordEntryData 
   return {
     id: record.id,
     type: record.type,
+    fork: record.fork,
     description: record.description,
     status: record.status,
     result: record.result,
@@ -273,14 +275,15 @@ export function reopenTarget(
   type: string,
   sessionFile: string | undefined,
   worktreeLost?: boolean,
+  fork?: true,
 ): { ok: true; type: SubagentType; sessionFile: string } | { ok: false; reason: string; gone: boolean } {
   if (sessionFile === undefined) {
-    return { ok: false, reason: "its conversation was not saved (`rememberAgents` or `persist_session` was off)", gone: true };
+    return { ok: false, reason: fork ? "its fork was in memory only" : "its conversation was not saved (`rememberAgents` or `persist_session` was off)", gone: true };
   }
   if (!existsSync(sessionFile)) return { ok: false, reason: "its session is gone", gone: true };
   if (worktreeLost) return { ok: false, reason: "its worktree no longer exists", gone: true };
-  const dispatch = resolveSpawnType(type);
-  if (!dispatch.ok || dispatch.fellBackFrom !== undefined) {
+  const dispatch = fork ? resolveMainAgentType(type) : resolveSpawnType(type);
+  if (!dispatch.ok || dispatch.fellBackFrom !== undefined || dispatch.fork !== fork) {
     return { ok: false, reason: `the ${type} agent is no longer available`, gone: false };
   }
   return { ok: true, type: dispatch.type, sessionFile };
