@@ -27,7 +27,7 @@ import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
-import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentInvocation, AgentRecord, AgentTombstone, ContextFile, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
@@ -445,6 +445,13 @@ export class AgentManager {
   private tombstones = new Map<string, AgentTombstone>();
 
   /**
+   * The main session's context files, handed to every agent this manager starts
+   * — top-level, nested, workflow and RPC alike. Set at session start from pi's
+   * discovery, then at each prompt to the files the session actually loaded.
+   */
+  private mainContextFiles?: ContextFile[];
+
+  /**
    * Agents waiting to start, tagged with the pool they wait on. One queue for
    * both pools: `drainQueue` picks the earliest entry whose own pool has room,
    * so neither can head-of-line-block the other, and every removal path
@@ -483,6 +490,11 @@ export class AgentManager {
     // Cleanup completed agents after 10 minutes (but keep sessions for resume)
     this.cleanupInterval = setInterval(() => this.cleanup(), 60_000);
     this.cleanupInterval.unref();
+  }
+
+  /** Record the main session's context files, for every agent started from now on. */
+  setMainContextFiles(files: readonly ContextFile[]): void {
+    this.mainContextFiles = [...files];
   }
 
   /** Update the max concurrent background agents limit. */
@@ -911,6 +923,7 @@ export class AgentManager {
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
       disallowedTools: options.disallowedTools,
+      contextFiles: this.mainContextFiles,
       resumeSessionFile: options.resumeSessionFile,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,

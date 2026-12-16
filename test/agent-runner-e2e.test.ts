@@ -32,7 +32,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { extensionCanonicalName, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
-import type { AgentConfig } from "../src/types.js";
+import type { AgentConfig, ContextFile } from "../src/types.js";
 import { registerFauxProvider } from "./helpers/pi-ai.js";
 
 // These tests spin up the REAL pi-mono runtime (loader + dynamic extension
@@ -353,7 +353,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     async function promptFor(
       type: string,
       cfg?: Partial<AgentConfig>,
-      dirs: { ctxCwd?: string; runCwd?: string; configCwd?: string } = {},
+      run: { ctxCwd?: string; runCwd?: string; configCwd?: string; contextFiles?: ContextFile[] } = {},
     ): Promise<string> {
       if (cfg) {
         registerAgents(
@@ -387,7 +387,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
         unregisterProvider: () => {},
       };
       const ctx: any = {
-        cwd: dirs.ctxCwd ?? cwd,
+        cwd: run.ctxCwd ?? cwd,
         getSystemPrompt: () => "PARENT",
         isProjectTrusted: () => true,
         model,
@@ -398,8 +398,9 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
         await runAgent(ctx, type, "go", {
           pi: makePi(),
           model,
-          ...(dirs.runCwd !== undefined && { cwd: dirs.runCwd }),
-          ...(dirs.configCwd !== undefined && { configCwd: dirs.configCwd }),
+          ...(run.runCwd !== undefined && { cwd: run.runCwd }),
+          ...(run.configCwd !== undefined && { configCwd: run.configCwd }),
+          ...(run.contextFiles !== undefined && { contextFiles: run.contextFiles }),
           onSessionCreated: (s) => {
             prompt = s.systemPrompt;
           },
@@ -411,78 +412,73 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     }
 
     describe("context files in replace mode", () => {
+      // On disk, so a test that sees them proves the runner read the disk.
       beforeEach(() => {
         writeFileSync(join(home, "AGENTS.md"), "GLOBAL RULE: be brief.\n");
       });
+      const MAIN: ContextFile[] = [{ path: "/main/AGENTS.md", content: "MAIN RULE: from the session.\n" }];
 
-      it("a replace-mode custom agent gets the global and project context files once", async () => {
-        const child = await promptFor("custom", {});
+      it("a replace-mode agent gets the main session's files once, not what is on disk", async () => {
+        const child = await promptFor("custom", {}, { contextFiles: MAIN });
         expect(child).toContain("Custom body.");
-        expect(count(child, "GLOBAL RULE: be brief.")).toBe(1);
-        expect(count(child, "PROJECT RULE: say hi.")).toBe(1);
+        expect(count(child, "MAIN RULE: from the session.")).toBe(1);
+        expect(child).not.toContain("GLOBAL RULE");
+        expect(child).not.toContain("PROJECT RULE");
       });
 
-      it("noContextFiles: true leaves both out", async () => {
-        const child = await promptFor("custom", { noContextFiles: true });
+      it.each([
+        ["an empty list (pi started with --no-context-files, or a host that turned them off)", []],
+        ["no list", undefined],
+      ])("%s leaves them all out", async (_label, contextFiles) => {
+        const child = await promptFor("custom", {}, { contextFiles: contextFiles as ContextFile[] | undefined });
         expect(child).toContain("Custom body.");
         expect(child).not.toContain("GLOBAL RULE");
         expect(child).not.toContain("PROJECT RULE");
       });
 
-      it.each(["--no-context-files", "-nc"])("starting pi with %s leaves both out", async (flag) => {
-        process.argv.push(flag);
-        let child: string;
-        try {
-          child = await promptFor("custom", {});
-        } finally {
-          process.argv.pop();
-        }
+      it("noContextFiles: true leaves them out", async () => {
+        const child = await promptFor("custom", { noContextFiles: true }, { contextFiles: MAIN });
         expect(child).toContain("Custom body.");
-        expect(child).not.toContain("GLOBAL RULE");
-        expect(child).not.toContain("PROJECT RULE");
+        expect(child).not.toContain("MAIN RULE");
       });
 
-      it("isolated: true limits tools only and keeps both", async () => {
-        const child = await promptFor("custom", { isolated: true });
-        expect(count(child, "GLOBAL RULE: be brief.")).toBe(1);
-        expect(count(child, "PROJECT RULE: say hi.")).toBe(1);
+      it("isolated: true limits tools only and keeps them", async () => {
+        const child = await promptFor("custom", { isolated: true }, { contextFiles: MAIN });
+        expect(count(child, "MAIN RULE: from the session.")).toBe(1);
       });
 
-      it("an agent working in another directory (a worktree copy) gets the parent's files, not that directory's", async () => {
+      it.each([
+        // Set the way a worktree spawn sets it: cwd only, no configCwd.
+        ["an agent in a worktree copy", (dir: string) => ({ runCwd: dir })],
+        // A nested spawn's ctx is the child's own, and nested-tools forwards the
+        // child's config root: its `cwd` target's parent project, or its worktree copy.
+        ["a nested agent under a cwd-spawned child", (dir: string) => ({ ctxCwd: dir, configCwd: cwd })],
+        ["a nested agent under a worktree child", (dir: string) => ({ runCwd: dir, configCwd: dir })],
+      ])("%s gets the main session's files, not its directory's", async (_label, dirs) => {
         // Under tmpdir like a managed worktree, so walking up from it never reaches `cwd`.
-        const copy = mkdtempSync(join(tmpdir(), "subagents-e2e-copy-"));
-        writeFileSync(join(copy, "AGENTS.md"), "COPY RULE: stale.\n");
+        const dir = mkdtempSync(join(tmpdir(), "subagents-e2e-dir-"));
+        writeFileSync(join(dir, "AGENTS.md"), "DIR RULE: stale.\n");
         try {
-          // Set the way a worktree spawn sets it: cwd only, no configCwd.
-          const child = await promptFor("custom", {}, { runCwd: copy });
-          expect(count(child, "GLOBAL RULE: be brief.")).toBe(1);
-          expect(count(child, "PROJECT RULE: say hi.")).toBe(1);
-          expect(child).not.toContain("COPY RULE");
+          const child = await promptFor("custom", {}, { ...dirs(dir), contextFiles: MAIN });
+          expect(count(child, "MAIN RULE: from the session.")).toBe(1);
+          expect(child).not.toContain("DIR RULE");
+          expect(child).not.toContain("PROJECT RULE");
         } finally {
-          rmSync(copy, { recursive: true, force: true });
-        }
-      });
-
-      it("a nested agent under a cwd-spawned child gets the project's files, not the child's target directory's", async () => {
-        // A nested spawn's ctx is the child's own, so ctx.cwd is the child's target;
-        // nested-tools forwards the parent project as configCwd.
-        const target = mkdtempSync(join(tmpdir(), "subagents-e2e-target-"));
-        writeFileSync(join(target, "AGENTS.md"), "TARGET RULE: injected.\n");
-        try {
-          const child = await promptFor("custom", {}, { ctxCwd: target, configCwd: cwd });
-          expect(count(child, "GLOBAL RULE: be brief.")).toBe(1);
-          expect(count(child, "PROJECT RULE: say hi.")).toBe(1);
-          expect(child).not.toContain("TARGET RULE");
-        } finally {
-          rmSync(target, { recursive: true, force: true });
+          rmSync(dir, { recursive: true, force: true });
         }
       });
 
       it.each(["Explore", "Plan"])("the built-in %s runs without them, as in Claude Code", async (type) => {
-        const child = await promptFor(type);
+        const child = await promptFor(type, undefined, { contextFiles: MAIN });
         expect(child).toContain("READ-ONLY MODE");
+        expect(child).not.toContain("MAIN RULE");
         expect(child).not.toContain("GLOBAL RULE");
-        expect(child).not.toContain("PROJECT RULE");
+      });
+
+      it("an append-mode agent does not add the list to the inherited parent prompt", async () => {
+        const child = await promptFor("custom", { promptMode: "append", systemPrompt: "" }, { contextFiles: MAIN });
+        expect(child).toContain("PARENT");
+        expect(child).not.toContain("MAIN RULE");
       });
 
       it("an append-mode agent does not load them on top of the inherited parent prompt", async () => {

@@ -3,10 +3,13 @@
  */
 
 import type { CacheRetention, ThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, NormalizedBuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import type { LifetimeUsage } from "./usage.js";
 
 export type { ThinkingLevel };
+
+/** One loaded AGENTS.md / CLAUDE.md, in the shape pi's system prompt takes it. */
+export type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
 
 /** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;

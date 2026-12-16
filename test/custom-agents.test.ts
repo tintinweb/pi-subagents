@@ -1238,14 +1238,14 @@ Prompt.`);
       expect(loaded.isolation).toBe("worktree");
     });
 
-    // The writer used to emit `run_in_background` only when truthy, so an
-    // explicit `false` was dropped. Harmless while foreground was the default
-    // and omission meant the same thing — but with `backgroundByDefault` on,
-    // dropping it flips the ejected agent to background.
     it.each(["Explore", "Plan"])("an ejected %s keeps running without the context files", (type) => {
       expect(roundTrip(DEFAULT_AGENTS.get(type)!).noContextFiles).toBe(true);
     });
 
+    // The writer used to emit `run_in_background` only when truthy, so an
+    // explicit `false` was dropped. Harmless while foreground was the default
+    // and omission meant the same thing — but with `backgroundByDefault` on,
+    // dropping it flips the ejected agent to background.
     it("preserves an explicit run_in_background: false instead of dropping it", () => {
       expect(roundTrip({ runInBackground: false }).runInBackground).toBe(false);
     });

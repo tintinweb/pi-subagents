@@ -18,7 +18,6 @@ import {
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
-  loadProjectContextFiles,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -35,7 +34,7 @@ import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth,
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
+import type { ContextFile, SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -609,6 +608,12 @@ export interface RunOptions {
    * `disallowedTools`. Set by the workflow host, for `agent({ disallowedTools })`.
    */
   disallowedTools?: string[];
+  /**
+   * The main session's context files (global and project AGENTS.md / CLAUDE.md),
+   * for a `replace`-mode agent to receive; none when omitted. Ignored for an
+   * `append`-mode agent or one with `no_context_files`.
+   */
+  contextFiles?: ContextFile[];
   /** Runtime bridge for opt-in child-safe nested delegation. */
   nestedRuntime?: {
     manager: NestedAgentManager;
@@ -1014,22 +1019,14 @@ export async function runAgent(
   const agentDir = getAgentDir();
 
   // Context files (global and project AGENTS.md/CLAUDE.md): a replace-mode agent
-  // gets the parent session's, as a Claude Code subagent gets CLAUDE.md, unless it
-  // sets `no_context_files` (Explore and Plan do) or pi was started with
-  // `--no-context-files` — mirroring the CLI as the extension loader below does
-  // for `--no-extensions` and `--no-mcp`. `isolated` limits tools only. They are
-  // found from `configCwd` when set, else the caller's cwd — not the agent's own
-  // cwd: a worktree copy under tmpdir would miss the files above the repo root and
-  // any uncommitted or untracked AGENTS.md, and a `cwd` target is a directory the
-  // user never opened. `configCwd` is the parent project for a `cwd` spawn and for
-  // a nested spawn under one (a nested spawn's `ctx` is the child's own); under a
-  // worktree child it is that copy, so a grandchild there gets the copy's
-  // committed files. pi renders them as its own `project_context` section after
-  // systemPromptOverride. An append-mode agent already has them inside the parent
-  // prompt it inherits, so it loads none. APPEND_SYSTEM.md stays suppressed for
-  // every agent.
-  const contextFiles = agentConfig?.promptMode === "replace" && agentConfig.noContextFiles !== true
-    && !process.argv.some((a) => a === "--no-context-files" || a === "-nc");
+  // gets the main session's (`options.contextFiles`), as a Claude Code subagent
+  // gets the CLAUDE.md files its main conversation loads, unless it sets
+  // `no_context_files` (Explore and Plan do). `isolated` limits tools only. The
+  // list is the same for a worktree, a `cwd` target and every nesting level. pi
+  // renders it as its own `project_context` section after systemPromptOverride.
+  // An append-mode agent already has the files inside the parent prompt it
+  // inherits, so it loads none. APPEND_SYSTEM.md stays suppressed for every agent.
+  const contextFiles = agentConfig?.promptMode === "replace" && agentConfig.noContextFiles !== true;
 
   // Extension loading:
   // - true  → all default-discovered extensions
@@ -1132,11 +1129,9 @@ export async function runAgent(
     noPromptTemplates: true,
     noThemes: true,
     // The loader would search from configCwd (the worktree copy for a worktree
-    // spawn), so it loads none and the override supplies the parent project's.
+    // spawn), so it loads none and the override supplies the main session's.
     noContextFiles: true,
-    agentsFilesOverride: contextFiles
-      ? () => ({ agentsFiles: loadProjectContextFiles({ cwd: options.configCwd ?? ctx.cwd, agentDir }) })
-      : undefined,
+    agentsFilesOverride: contextFiles ? () => ({ agentsFiles: options.contextFiles ?? [] }) : undefined,
     systemPromptOverride: () => systemPrompt,
     appendSystemPromptOverride: () => [],
   });
