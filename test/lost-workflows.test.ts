@@ -100,7 +100,7 @@ function boot(branch: any[]) {
   // A user prompt: what `before_agent_start` adds goes out with it and lands on
   // the branch, as pi saves it at `message_end`.
   const prompt = async () => {
-    const message = (await lifecycle.get("before_agent_start")?.({ type: "before_agent_start", prompt: "next" }, context))?.message;
+    const message = (await lifecycle.get("before_agent_start")?.({ type: "before_agent_start", prompt: "next", systemPromptOptions: { contextFiles: [] } }, context))?.message;
     if (message) branch.push({ type: "custom_message", ...message });
     return message;
   };

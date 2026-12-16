@@ -257,37 +257,32 @@ describe("agent-runner final output capture", () => {
     expect(result.responseText).toBe("LOCKED");
   });
 
-  it("announces the child before bindExtensions and as bound after (#332)", async () => {
+  it("calls onBeforeBind synchronously before bindExtensions (#332)", async () => {
     const { session } = createSession("ANNOUNCED");
-    (session as any).sessionId = "child-1";
     const order: string[] = [];
-    const evPi = { events: { emit: vi.fn((c: string) => { order.push(c); }) } } as any;
     session.bindExtensions.mockImplementation(async () => { order.push("bindExtensions"); });
     createAgentSession.mockResolvedValue({ session });
-    const c = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "root-1" } };
 
-    await runAgent(c, "Explore", "go", { pi: evPi });
+    await runAgent(ctx, "Explore", "go", {
+      pi,
+      onBeforeBind: (s) => { expect(s).toBe(session); order.push("onBeforeBind"); },
+      onSessionCreated: () => { order.push("onSessionCreated"); },
+    });
 
-    expect(order.filter((e) => e === "bindExtensions" || e.startsWith("subagents:child:"))).toEqual([
-      "subagents:child:session-created",
-      "bindExtensions",
-      "subagents:child:bound",
-    ]);
-    expect(evPi.events.emit).toHaveBeenCalledWith("subagents:child:session-created", { sessionId: "child-1", parentSessionId: "root-1" });
+    expect(order).toEqual(["onBeforeBind", "bindExtensions", "onSessionCreated"]);
   });
 
-  it("closes the announcement and skips bound when bindExtensions throws (#332)", async () => {
+  it("reaches onBeforeBind but not onSessionCreated when bindExtensions throws (#332)", async () => {
     const { session } = createSession("X");
-    (session as any).sessionId = "child-1";
-    (session as any).dispose = vi.fn();
-    const evPi = { events: { emit: vi.fn() } } as any;
     session.bindExtensions.mockRejectedValue(new Error("bind failed"));
     createAgentSession.mockResolvedValue({ session });
+    const onBeforeBind = vi.fn();
+    const onSessionCreated = vi.fn();
 
-    await expect(runAgent(ctx, "Explore", "go", { pi: evPi })).rejects.toThrow("bind failed");
+    await expect(runAgent(ctx, "Explore", "go", { pi, onBeforeBind, onSessionCreated })).rejects.toThrow("bind failed");
 
-    const channels = evPi.events.emit.mock.calls.map((c: any[]) => c[0]);
-    expect(channels).toEqual(["subagents:child:session-created", "subagents:child:disposed"]);
+    expect(onBeforeBind).toHaveBeenCalledOnce();
+    expect(onSessionCreated).not.toHaveBeenCalled();
   });
 
   it("binds extensions before prompting", async () => {
@@ -445,19 +440,17 @@ describe("agent-runner final output capture", () => {
     expect(createAgentSession.mock.calls[0][0]).not.toHaveProperty("modelRuntime");
   });
 
-  it("suppresses AGENTS.md/CLAUDE.md/APPEND_SYSTEM.md for subagents", async () => {
+  it("suppresses APPEND_SYSTEM.md for subagents", async () => {
     const { session } = createSession("ISOLATED");
     createAgentSession.mockResolvedValue({ session });
 
     await runAgent(ctx, "Explore", "Say ISOLATED", { pi });
 
-    // noContextFiles skips AGENTS.md/CLAUDE.md at the loader source;
     // appendSystemPromptOverride suppresses APPEND_SYSTEM.md (no flag equivalent).
+    // Which agents get AGENTS.md/CLAUDE.md is covered against the real loader in
+    // agent-runner-e2e.test.ts ("context files in replace mode").
     expect(defaultResourceLoaderCtor).toHaveBeenCalledWith(
-      expect.objectContaining({
-        noContextFiles: true,
-        appendSystemPromptOverride: expect.any(Function),
-      }),
+      expect.objectContaining({ appendSystemPromptOverride: expect.any(Function) }),
     );
     // The override returns an empty list so any loaded sources are discarded.
     const ctorArgs = defaultResourceLoaderCtor.mock.calls[0][0];

@@ -13,7 +13,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { type AgentSession, type BeforeAgentStartEventResult, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, type BeforeAgentStartEventResult, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, matchesKey, type ScrollViewScrollbar, type SettingItem, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
@@ -646,6 +646,10 @@ export default function (pi: ExtensionAPI) {
     try {
       pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
     } catch { /* stale `pi` after a session replacement */ }
+  }, (event, record, ids) => {
+    // Channel names and the two ids follow the subagent adapter convention that
+    // permission extensions such as @gotgenes/pi-permission-system listen for (#332).
+    pi.events.emit(`subagents:child:${event}`, { ...toSubagentInfo(record), ...ids });
   });
 
   // Expose manager via Symbol.for() global registry for cross-package access.
@@ -885,7 +889,16 @@ export default function (pi: ExtensionAPI) {
   // session the next prompt finds nothing left to report. By then the workflow
   // collision check, which can turn workflows off, has run, and an agent
   // resumed in the meantime is live and left out.
-  pi.on("before_agent_start", (_event, ctx) => lostWorkNotice(ctx));
+  //
+  // The same event carries the context files this session loaded, which a
+  // replace-mode subagent receives (as a Claude Code subagent gets the CLAUDE.md
+  // files of its main conversation). Read here because a tool's ctx has no
+  // getSystemPromptOptions(); it reflects --no-context-files, the host's loader
+  // options and any extension's override, as of the handlers that ran before.
+  pi.on("before_agent_start", (event, ctx) => {
+    manager.setMainContextFiles(event.systemPromptOptions.contextFiles);
+    return lostWorkNotice(ctx);
+  });
 
   const registryEntry = {
     waitForAll: () => manager.waitForAll(),
@@ -955,6 +968,16 @@ export default function (pi: ExtensionAPI) {
       watchHandoffKey(ctx.ui);
     }
     manager.clearCompleted(true);
+    // Until this session's first prompt hands over the files it loaded, agents
+    // get what pi discovers for it: from this session's cwd, the way pi's CLI
+    // does, and none under --no-context-files. A `--subagents-workflow-file` run
+    // starts here, before any prompt. Replaces the previous session's list, which
+    // may belong to another project.
+    manager.setMainContextFiles(
+      process.argv.some((a) => a === "--no-context-files" || a === "-nc")
+        ? []
+        : loadProjectContextFiles({ cwd: ctx.cwd, agentDir: getAgentDir() }),
+    );
     // This session's own agents, by name, so `@handle` and `get_subagent_result`
     // reach them after a reload or a restart as they did before it.
     manager.restoreTombstones(latestAgentRecordEntries(ctx.sessionManager.getBranch()));

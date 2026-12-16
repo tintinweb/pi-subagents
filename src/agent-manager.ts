@@ -27,7 +27,7 @@ import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
-import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentInvocation, AgentRecord, AgentTombstone, ChildSessionIds, ContextFile, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
@@ -52,6 +52,13 @@ export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void
  * is not double-booked.)
  */
 export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
+/**
+ * A child session's lifecycle (#332): `session-created` synchronously before its
+ * extensions bind, `bound` once they have, and `disposed` once, when the session
+ * is torn down or the run failed before binding finished. Not per run: a finished
+ * agent keeps its session for resume until the record is removed.
+ */
+export type OnChildSession = (event: "session-created" | "bound" | "disposed", record: AgentRecord, ids: ChildSessionIds) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
 
 /**
@@ -411,6 +418,14 @@ export class AgentManager {
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
   private onSteered?: OnAgentSteered;
+  private onChildSession?: OnChildSession;
+  /**
+   * Removed records whose session is still shutting down, by session id. A reopen of
+   * the same session in that window sends the old `disposed` first, so it cannot
+   * arrive after the new `session-created` and unregister the live session. Quit
+   * awaits the shutdowns, so their `disposed` still precedes `subagents:disposed`.
+   */
+  private disposing = new Map<string, { record: AgentRecord; shutdown: Promise<void> }>();
   private maxConcurrent: number;
   private maxConcurrentForeground = DEFAULT_MAX_CONCURRENT_FOREGROUND;
   private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
@@ -445,6 +460,13 @@ export class AgentManager {
   private tombstones = new Map<string, AgentTombstone>();
 
   /**
+   * The main session's context files, handed to every agent this manager starts
+   * — top-level, nested, workflow and RPC alike. Set at session start from pi's
+   * discovery, then at each prompt to the files the session actually loaded.
+   */
+  private mainContextFiles?: ContextFile[];
+
+  /**
    * Agents waiting to start, tagged with the pool they wait on. One queue for
    * both pools: `drainQueue` picks the earliest entry whose own pool has room,
    * so neither can head-of-line-block the other, and every removal path
@@ -472,6 +494,7 @@ export class AgentManager {
     onUsage?: OnAgentUsage,
     onSteered?: OnAgentSteered,
     onCheckpoint?: OnAgentStart,
+    onChildSession?: OnChildSession,
   ) {
     this.onComplete = onComplete;
     this.onStart = onStart;
@@ -479,10 +502,16 @@ export class AgentManager {
     this.onCompact = onCompact;
     this.onUsage = onUsage;
     this.onSteered = onSteered;
+    this.onChildSession = onChildSession;
     this.maxConcurrent = maxConcurrent;
     // Cleanup completed agents after 10 minutes (but keep sessions for resume)
     this.cleanupInterval = setInterval(() => this.cleanup(), 60_000);
     this.cleanupInterval.unref();
+  }
+
+  /** Record the main session's context files, for every agent started from now on. */
+  setMainContextFiles(files: readonly ContextFile[]): void {
+    this.mainContextFiles = [...files];
   }
 
   /** Update the max concurrent background agents limit. */
@@ -911,6 +940,7 @@ export class AgentManager {
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
       disallowedTools: options.disallowedTools,
+      contextFiles: this.mainContextFiles,
       resumeSessionFile: options.resumeSessionFile,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
@@ -948,6 +978,16 @@ export class AgentManager {
         depth: record.depth ?? 1,
         maxSubagentDepth: record.maxSubagentDepth,
       },
+      onBeforeBind: (session) => {
+        const sessionId = session.sessionId;
+        if (!sessionId) return;
+        const previous = this.disposing.get(sessionId);
+        if (previous) this.childDisposed(previous.record);
+        // The spawning session: the main one, or for a nested agent its parent agent's.
+        const parentSessionId = ctx.sessionManager?.getSessionId?.();
+        record.childSession = parentSessionId ? { sessionId, parentSessionId } : { sessionId };
+        this.onChildSession?.("session-created", record, record.childSession);
+      },
       onSessionCreated: (session) => {
         record.session = session;
         // Capture now, while the session object exists: after eviction this
@@ -959,6 +999,9 @@ export class AgentManager {
         // stubbed session must degrade to "not resumable" rather than throw
         // and take the whole spawn down with it.
         record.sessionFile = session.sessionManager?.getSessionFile?.();
+        // Binding has resolved. Before the caller's hooks below, so one that throws
+        // cannot suppress it.
+        if (record.childSession) this.onChildSession?.("bound", record, record.childSession);
         // Same reason, different field: the model and thinking level are only
         // knowable once pi has resolved its defaults and clamped the level to
         // what the model supports. Writing them back here makes the record
@@ -1045,6 +1088,9 @@ export class AgentManager {
         }
         record.error = err instanceof Error ? err.message : String(err);
         record.completedAt ??= Date.now();
+        // Failed before the session reached the record (a throwing bind), so no
+        // removal will ever close what was announced.
+        if (!record.session) this.childDisposed(record);
 
         detach();
 
@@ -1740,7 +1786,17 @@ export class AgentManager {
     // Fire-and-forget is right here and only here: this runs from the 60s cleanup timer
     // and from `clearCompleted()` on session boundaries, with the process staying alive,
     // so handlers get their full window. The quit path awaits instead — see dispose().
-    void shutdownChildSession(session);
+    const shutdown = shutdownChildSession(session).then(() => this.childDisposed(record));
+    if (record.childSession) this.disposing.set(record.childSession.sessionId, { record, shutdown });
+  }
+
+  /** Announce, once, that a record's child session is gone. */
+  private childDisposed(record: AgentRecord): void {
+    const ids = record.childSession;
+    if (!ids) return;
+    record.childSession = undefined;
+    this.disposing.delete(ids.sessionId);
+    this.onChildSession?.("disposed", record, ids);
   }
 
   /**
@@ -1981,7 +2037,7 @@ export class AgentManager {
     // Clear queue — via dequeue, so anyone blocked in spawnAndWait is woken
     // rather than left awaiting a gate nothing will ever resolve.
     this.dequeue(() => true);
-    const sessions = [...this.agents.values()].map(record => record.session);
+    const records = [...this.agents.values()];
     this.agents.clear();
     this.startups.clear();
     if (pi) {
@@ -1998,6 +2054,15 @@ export class AgentManager {
     // Awaited, unlike the eviction path: pi awaits this extension's `session_shutdown`
     // handler and the process exits right after it returns, so anything left unawaited
     // here never runs at all. Bounded — each call carries its own ceiling, concurrently.
-    await Promise.all(sessions.map(session => shutdownChildSession(session)));
+    // Each `disposed` follows its child's own `session_shutdown`, and all of them
+    // precede `subagents:disposed`, which index.ts emits once this resolves.
+    await Promise.all([
+      ...records.map(async record => {
+        await shutdownChildSession(record.session);
+        this.childDisposed(record);
+      }),
+      // Evicted just before quit, still shutting down.
+      ...[...this.disposing.values()].map(pending => pending.shutdown),
+    ]);
   }
 }
