@@ -278,6 +278,32 @@ describe("AgentManager — nested runtime propagation", () => {
     );
   });
 
+  it("hands every spawn, nested included, the main session's latest context files", async () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const files = [{ path: "/p/AGENTS.md", content: "RULE" }];
+
+    const before = manager.spawn(mockPi, mockCtx, "scout", "before", { description: "before", isBackground: true });
+    await manager.getRecord(before)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toBeUndefined();
+
+    manager.setMainContextFiles(files);
+    const top = manager.spawn(mockPi, mockCtx, "scout", "top", { description: "top", isBackground: true });
+    await manager.getRecord(top)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual(files);
+
+    const child = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, parentAgentId: top, depth: 2,
+    });
+    await manager.getRecord(child)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual(files);
+
+    manager.setMainContextFiles([]);
+    const after = manager.spawn(mockPi, mockCtx, "scout", "after", { description: "after", isBackground: true });
+    await manager.getRecord(after)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual([]);
+  });
+
   it("defaults top-level subagents to depth one", async () => {
     resolvedRun();
     manager = new AgentManager();

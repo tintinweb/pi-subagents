@@ -34,7 +34,7 @@ import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth,
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
+import type { ContextFile, SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -608,6 +608,12 @@ export interface RunOptions {
    * `disallowedTools`. Set by the workflow host, for `agent({ disallowedTools })`.
    */
   disallowedTools?: string[];
+  /**
+   * The main session's context files (global and project AGENTS.md / CLAUDE.md),
+   * for a `replace`-mode agent to receive; none when omitted. Ignored for an
+   * `append`-mode agent or one with `no_context_files`.
+   */
+  contextFiles?: ContextFile[];
   /** Runtime bridge for opt-in child-safe nested delegation. */
   nestedRuntime?: {
     manager: NestedAgentManager;
@@ -1012,6 +1018,16 @@ export async function runAgent(
 
   const agentDir = getAgentDir();
 
+  // Context files (global and project AGENTS.md/CLAUDE.md): a replace-mode agent
+  // gets the main session's (`options.contextFiles`), as a Claude Code subagent
+  // gets the CLAUDE.md files its main conversation loads, unless it sets
+  // `no_context_files` (Explore and Plan do). `isolated` limits tools only. The
+  // list is the same for a worktree, a `cwd` target and every nesting level. pi
+  // renders it as its own `project_context` section after systemPromptOverride.
+  // An append-mode agent already has the files inside the parent prompt it
+  // inherits, so it loads none. APPEND_SYSTEM.md stays suppressed for every agent.
+  const contextFiles = agentConfig?.promptMode === "replace" && agentConfig.noContextFiles !== true;
+
   // Extension loading:
   // - true  → all default-discovered extensions
   // - false → none (noExtensions)
@@ -1020,11 +1036,6 @@ export async function runAgent(
   //   "*" keeps all default-discovered extensions. Excluded extensions never
   //   bind handlers or register tools (their factory still runs once).
   //
-  // Suppress AGENTS.md/CLAUDE.md and APPEND_SYSTEM.md — upstream's
-  // buildSystemPrompt() re-appends both AFTER systemPromptOverride, which
-  // would defeat prompt_mode: replace and isolated: true. Parent context, if
-  // wanted, reaches the subagent via prompt_mode: append (parentSystemPrompt
-  // is embedded in systemPromptOverride) or inherit_context (conversation).
   // `ext:` selectors from the `tools:` CSV narrow which extension tools surface to
   // the LLM. They do NOT control loading — `extensions:` is the sole authority for
   // which extensions load. `ext:foo` against an extension that `extensions:` excluded
@@ -1117,7 +1128,10 @@ export async function runAgent(
     noSkills,
     noPromptTemplates: true,
     noThemes: true,
+    // The loader would search from configCwd (the worktree copy for a worktree
+    // spawn), so it loads none and the override supplies the main session's.
     noContextFiles: true,
+    agentsFilesOverride: contextFiles ? () => ({ agentsFiles: options.contextFiles ?? [] }) : undefined,
     systemPromptOverride: () => systemPrompt,
     appendSystemPromptOverride: () => [],
   });

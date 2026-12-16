@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **⚠️ Note — custom subagents now get your AGENTS.md / CLAUDE.md**. A `replace`-mode agent, the default for custom agents, now receives the global and project context files your main session loaded, so its system prompt grows by their size. This includes agents with `isolated: true`, which limits only their tools. Set `no_context_files: true` on an agent that should run without them. An Explore or Plan you ejected earlier lacks this setting; add `no_context_files: true` to keep it running without them.
+
+### Changed
+- **Custom subagents follow your AGENTS.md / CLAUDE.md, as in Claude Code**. A `replace`-mode agent used to run with none of them, so an agent file copied from Claude Code lost the project's instructions. It now gets the files your main session loaded, also when it works in a worktree or another `cwd`, or is nested. Turn them off per agent with `no_context_files: true` (Claude Code's `omitClaudeMd` also works), or for every subagent by starting pi with `--no-context-files`. Explore and Plan run without them, as in Claude Code, and `append`-mode agents such as `general-purpose` are unchanged.
+
 ## [0.27.0] - 2026-12-13
 
 > **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.

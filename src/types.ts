@@ -3,10 +3,13 @@
  */
 
 import type { CacheRetention, ThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, NormalizedBuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import type { LifetimeUsage } from "./usage.js";
 
 export type { ThinkingLevel };
+
+/** One loaded AGENTS.md / CLAUDE.md, in the shape pi's system prompt takes it. */
+export type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
 
 /** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;
@@ -81,6 +84,13 @@ export interface AgentConfig {
   allowedSubagents?: "all" | string[];
   systemPrompt: string;
   promptMode: "replace" | "append";
+  /**
+   * Run without the global and project context files (`AGENTS.md`, `CLAUDE.md`)
+   * that a `replace`-mode agent otherwise gets — pi's `--no-context-files` for one
+   * agent, and Claude Code's `omitClaudeMd`. An `append`-mode agent already has
+   * them inside the parent prompt it inherits.
+   */
+  noContextFiles?: boolean;
   /** Default for spawn: fork parent conversation. undefined = caller decides. */
   inheritContext?: boolean;
   /** Default for spawn: run in background. undefined = caller decides. */
