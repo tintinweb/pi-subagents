@@ -180,6 +180,26 @@ describe("AgentManager child-session lifecycle (#332)", () => {
     expect(log.slice(-2)).toEqual(["dispose", "disposed"]);
   });
 
+  it("announces nothing for a session created after the manager shut down", async () => {
+    let release!: () => void;
+    const created = new Promise<void>((r) => { release = r; });
+    const session = childSession(log);
+    vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, _p: any, opts: any) => {
+      await created; // still creating its session when the quit lands
+      opts.onBeforeBind?.(session);
+      opts.onSessionCreated?.(session);
+      return { responseText: "", session, aborted: true, steered: false };
+    });
+    const id = manager.spawn({} as any, spawnCtx(), "general-purpose", "go", { description: "d" });
+    const run = manager.getRecord(id)!.promise;
+
+    await manager.dispose();
+    release();
+    await run;
+
+    expect(calls).toEqual([]);
+  });
+
   it("emits bound even when a caller's onSessionCreated throws", async () => {
     runBinding(log, childSession(log));
     const id = manager.spawn({} as any, spawnCtx(), "general-purpose", "go", {

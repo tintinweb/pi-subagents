@@ -55,7 +55,7 @@ export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
 /**
  * A child session's lifecycle (#332): `session-created` synchronously before its
  * extensions bind, `bound` once they have, and `disposed` once, when the session
- * is torn down or the run failed before binding finished. Not per run: a finished
+ * is torn down or the run failed before the session reached the record. Not per run: a finished
  * agent keeps its session for resume until the record is removed.
  */
 export type OnChildSession = (event: "session-created" | "bound" | "disposed", record: AgentRecord, ids: ChildSessionIds) => void;
@@ -426,6 +426,12 @@ export class AgentManager {
    * awaits the shutdowns, so their `disposed` still precedes `subagents:disposed`.
    */
   private disposing = new Map<string, { record: AgentRecord; shutdown: Promise<void> }>();
+  /**
+   * Set by `dispose()`. A run still creating its session then reaches binding anyway
+   * (a stop skips only the prompt), and must not announce a session after
+   * `subagents:disposed` that nothing would ever dispose.
+   */
+  private shutDown = false;
   private maxConcurrent: number;
   private maxConcurrentForeground = DEFAULT_MAX_CONCURRENT_FOREGROUND;
   private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
@@ -980,7 +986,7 @@ export class AgentManager {
       },
       onBeforeBind: (session) => {
         const sessionId = session.sessionId;
-        if (!sessionId) return;
+        if (!sessionId || this.shutDown) return;
         const previous = this.disposing.get(sessionId);
         if (previous) this.childDisposed(previous.record);
         // The spawning session: the main one, or for a nested agent its parent agent's.
@@ -1088,8 +1094,8 @@ export class AgentManager {
         }
         record.error = err instanceof Error ? err.message : String(err);
         record.completedAt ??= Date.now();
-        // Failed before the session reached the record (a throwing bind), so no
-        // removal will ever close what was announced.
+        // Failed before the session reached the record (a throwing bind, for one),
+        // so no removal will ever close what was announced.
         if (!record.session) this.childDisposed(record);
 
         detach();
@@ -2033,6 +2039,7 @@ export class AgentManager {
    *   it (tests, teardown of a manager that never spawned) skips the prune.
    */
   async dispose(pi?: ExtensionAPI): Promise<void> {
+    this.shutDown = true;
     clearInterval(this.cleanupInterval);
     // Clear queue — via dequeue, so anyone blocked in spawnAndWait is woken
     // rather than left awaiting a gate nothing will ever resolve.
