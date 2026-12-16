@@ -130,11 +130,11 @@ You are operating as a sub-agent invoked to handle a specific task.
       ? `\n\n<agent_instructions>\n${config.systemPrompt}\n</agent_instructions>`
       : "";
 
-    // Place shared/stable content first so the LLM's KV cache can reuse the
-    // inherited prefix across all subagent invocations. The parent prompt is
-    // placed verbatim (no wrapper tag) so it forms an identical byte prefix
-    // with the parent session, maximising KV cache hits. The <active_agent>
-    // tag and env block vary per call and are placed after the cached prefix.
+    // Stable content first, so children of the same agent type send an
+    // identical prefix and reuse each other's prompt cache. The <active_agent>
+    // tag and env block vary per call and come after it. A child never reuses
+    // the parent's cache: its tool list, which the cache key starts with,
+    // differs from the parent's (#497).
     return identity + "\n\n" + bridge + "\n\n" + activeAgentTag + envBlock + worktreeBlock + workflowBlock + delegationBlock + customSection + extrasSuffix;
   }
 
@@ -152,17 +152,18 @@ ${envBlock}`;
  *
  * Pi renders a prompt as the preamble followed by tagged sections in a fixed order:
  * `tools`, `rules`, `docs` (default preamble only), `addendum`, `project_context`,
- * `skills`, `cwd`, then the sections extensions add during a turn. The child session renders its own `skills` (from its `skills:`
- * setting), its own `cwd` and its own extension sections after the inherited text.
+ * `skills`, `model` (pi >= 1.9.1), `cwd`, then the sections extensions add during a
+ * turn. The child session renders its own `skills` (from its `skills:` setting), its
+ * own `model`, its own `cwd` and its own extension sections after the inherited text.
  * Inheriting the parent's copies too listed them twice, showed the parent's skills to
- * children configured with `skills: false` or a preload list, and left copies that
- * section-editing extensions in the child cannot reach. It also made the result depend
- * on timing: `getSystemPrompt()` includes the extension sections only while the
- * parent's turn runs.
+ * children configured with `skills: false` or a preload list, named the parent's model
+ * to a child running on another, and left copies that section-editing extensions in
+ * the child cannot reach. It also made the result depend on timing:
+ * `getSystemPrompt()` includes the extension sections only while the parent's turn runs.
  *
- * Returns the text before the `skills` section, or before the `cwd` section when there
- * are no skills. A prompt without the `cwd` section (for example, a forced prompt) is
- * returned unchanged.
+ * Returns the text before the `skills` and `model` sections that directly precede the
+ * `cwd` section, or before `cwd` when there are neither. A prompt without the `cwd`
+ * section (for example, a forced prompt) is returned unchanged.
  *
  * @param rendered  The parent's `ctx.getSystemPrompt()`.
  * @param cwd  The cwd the parent's prompt was rendered with.
@@ -170,32 +171,46 @@ ${envBlock}`;
 export function inheritableParentPrompt(rendered: string, cwd: string): string {
   const cwdAt = rendered.lastIndexOf(cwdSection(cwd));
   if (cwdAt < 0) return rendered;
-  const head = rendered.slice(0, cwdAt);
-  if (!head.endsWith("\n</skills>")) return head;
-  const skillsAt = head.lastIndexOf("\n\n<skills>\n");
-  return skillsAt < 0 ? head : head.slice(0, skillsAt);
+  return withoutTrailingSections(rendered.slice(0, cwdAt), ["skills", "model"]);
 }
 
 /**
- * The parent's rendered system prompt without its `cwd` section, for a session that
- * renders its own `cwd` after the prompt it is given and adds nothing else.
+ * The parent's rendered system prompt without its `model` and `cwd` sections, for a
+ * session that renders its own `model` and `cwd` after the prompt it is given and adds
+ * nothing else.
  *
- * Everything else is kept, including sections after `cwd` (extension sections present
- * while the parent's turn runs). A prompt without the section (for example, a forced
- * prompt) is returned unchanged.
+ * Everything else is kept, including `skills` (the session loads none) and sections
+ * after `cwd` (extension sections present while the parent's turn runs). A prompt
+ * without the `cwd` section (for example, a forced prompt) is returned unchanged.
  *
  * @param rendered  The parent's `ctx.getSystemPrompt()`.
  * @param cwd  The cwd the parent's prompt was rendered with.
  */
-export function withoutCwdSection(rendered: string, cwd: string): string {
+export function withoutSessionSections(rendered: string, cwd: string): string {
   const section = cwdSection(cwd);
   const at = rendered.lastIndexOf(section);
-  return at < 0 ? rendered : rendered.slice(0, at) + rendered.slice(at + section.length);
+  if (at < 0) return rendered;
+  return withoutTrailingSections(rendered.slice(0, at), ["model"]) + rendered.slice(at + section.length);
 }
 
 /** The `cwd` section as pi renders it after the preceding section. */
 function cwdSection(cwd: string): string {
   return `\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+}
+
+/**
+ * `head` without the sections named in `names` at its end, in any order. Only sections
+ * pi renders from the session's own state are named, so a preamble that ends in a
+ * tagged block of its own (a custom SYSTEM.md) keeps it.
+ */
+function withoutTrailingSections(head: string, names: readonly string[]): string {
+  let rest = head;
+  for (;;) {
+    const name = names.find((n) => rest.endsWith(`\n</${n}>`));
+    const at = name === undefined ? -1 : rest.lastIndexOf(`\n\n<${name}>\n`);
+    if (at < 0) return rest;
+    rest = rest.slice(0, at);
+  }
 }
 
 /** Fallback base prompt when parent system prompt is unavailable in append mode. */

@@ -3,12 +3,12 @@
  * parent session (#459).
  *
  * The clone gets the parent's rendered prompt as its preamble, and pi then
- * renders the clone's own `cwd` section after it. `runMentionClone` removes the
- * parent's copy by matching pi's rendering of that section. Nothing here writes
- * that rendering by hand: the parent is a real session (context file, inline
- * extension), and every assertion compares against the system-message sections
- * pi itself sends to the model. If pi changes how it renders `cwd`, the match
- * stops working and these go red.
+ * renders the clone's own `model` (pi >= 1.9.1) and `cwd` sections after it.
+ * `runMentionClone` removes the parent's copies by matching pi's rendering of
+ * those sections. Nothing here writes that rendering by hand: the parent is a
+ * real session (context file, inline extension), and every assertion compares
+ * against the system-message sections pi itself sends to the model. If pi
+ * changes how it renders them, the match stops working and these go red.
  *
  * `getSystemPrompt()` has three shapes, and a mention can see each one, because
  * pi runs `input` handlers for a steer/follow-up typed while a turn streams:
@@ -170,7 +170,8 @@ describe("mention clone system prompt against a real parent session", () => {
     expect(rendered(clone)).toBe(parentPromptAtMention);
   });
 
-  it("matches a cwd with backslashes as pi renders it", async () => {
+  // On Windows a backslash is a path separator, not part of a name.
+  it.skipIf(process.platform === "win32")("matches a cwd with backslashes as pi renders it", async () => {
     // A legal filename on POSIX; pi renders it with forward slashes, as for a Windows path.
     const { clone, parentPromptAtMention } = await run("idle", "back\\slash");
     expect(clone.sections?.cwd).toContain("back/slash");
@@ -186,10 +187,14 @@ describe("mention clone system prompt against a real parent session", () => {
     for (const text of Object.values(parentSections)) expect(count(clonePrompt, text)).toBe(1);
   });
 
-  it("mid-turn with a forced prompt, the clone gets that prompt whole plus its own cwd", async () => {
+  it("mid-turn with a forced prompt, the clone gets that prompt whole plus its own model and cwd", async () => {
     const { parent, clone } = await run("forced");
     expect(parent?.content).toBe(FORCED);
-    expect(Object.keys(clone.sections ?? {})).toEqual(["preamble", "cwd"]);
-    expect(clone.sections?.preamble).toBe(FORCED);
+    // pi >= 1.9.1 renders a `model` section for every session, naming its own model.
+    const sections = clone.sections ?? {};
+    const own = "model" in sections ? ["preamble", "model", "cwd"] : ["preamble", "cwd"];
+    expect(Object.keys(sections)).toEqual(own);
+    if ("model" in sections) expect(sections.model).toContain("faux-1");
+    expect(sections.preamble).toBe(FORCED);
   });
 });

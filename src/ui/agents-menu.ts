@@ -20,9 +20,10 @@ import type { ModelRegistry } from "../model-resolver.js";
 import { packageNameForPath } from "../package-resources.js";
 import type { SubagentScheduler } from "../schedule.js";
 import { type AgentConfig, type AgentRecord, THINKING_LEVELS } from "../types.js";
+import { formatElapsed } from "../workflow/progress.js";
 import { isWorktreeIsolationEnabled } from "../worktree.js";
 import { agentTree } from "./agent-tree.js";
-import { formatDuration, getDisplayName } from "./agent-widget.js";
+import { getDisplayName } from "./agent-widget.js";
 import { showSchedulesMenu } from "./schedule-menu.js";
 import { selectItem } from "./select-item.js";
 import { showWorkflowsMenu, type WorkflowMenuDeps } from "./workflow-menu.js";
@@ -194,7 +195,8 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     // string match would open whichever came first.
     const row = await selectItem(ctx.ui, "Running agents", rows, ({ record: a, prefix }) => {
       const dn = getDisplayName(a.type);
-      const dur = formatDuration(a.startedAt, a.completedAt);
+      // No "(running)" suffix: the row already names the status.
+      const dur = formatElapsed((a.completedAt ?? Date.now()) - a.startedAt);
       return `${prefix}${dn} (${a.description}) · ${a.toolUses} tools · ${a.status} · ${dur}`;
     });
     if (!row) return;
@@ -390,7 +392,7 @@ export function createAgentsMenu(deps: AgentsMenuDeps): { showAgentsMenu(ctx: Ex
     const targetDir = location.startsWith("Project") ? projectAgentsDir() : personalAgentsDir();
 
     const method = await ctx.ui.select("Creation method", [
-      "Generate with Claude (recommended)",
+      "Generate with Pi (recommended)",
       "Manual configuration",
     ]);
     if (!method) return;

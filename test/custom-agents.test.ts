@@ -12,19 +12,24 @@ import type { AgentConfig } from "../src/types.js";
 describe("loadCustomAgents", () => {
   let tmpDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "pi-test-"));
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });
@@ -1321,6 +1326,7 @@ describe("package-provided agents", () => {
   let tmpDir: string;
   let pkgDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
@@ -1328,14 +1334,18 @@ describe("package-provided agents", () => {
     pkgDir = join(tmpDir, "package", "agents");
     mkdirSync(pkgDir, { recursive: true });
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });

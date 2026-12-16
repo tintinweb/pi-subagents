@@ -336,6 +336,8 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
       expect(count(child, "<name>demo-skill</name>")).toBe(1);
       expect(count(child, "<available_skills>")).toBe(1);
       expect(count(child, "<cwd>")).toBe(1);
+      // pi >= 1.9.1 renders a `model` section for every session; the child keeps only its own.
+      expect(count(child, "<model>")).toBe(count(parent, "<model>"));
       expect(count(child, "PROJECT RULE: say hi.")).toBe(1);
       // The inherited part is still a byte prefix of the parent's prompt.
       expect(child.startsWith(parent.slice(0, parent.indexOf("\n\n<skills>\n")))).toBe(true);

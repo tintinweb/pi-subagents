@@ -42,6 +42,7 @@
  * names. See `test/subagents-print-mode-e2e.test.ts` for usage.
  */
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +64,7 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   DefaultResourceLoader,
+  type EventBus,
   getAgentDir,
   type InlineExtension,
   SessionManager,
@@ -81,6 +83,19 @@ export interface ManagerHandle {
   waitForAll(): Promise<void>;
   hasRunning(): boolean;
   getRecord(id: string): unknown;
+}
+
+/**
+ * Removes a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Async `rm`, because only it retries an
+ * EBUSY on the directory itself; `rmSync` retries only after ENOTEMPTY. Still
+ * fails if the directory stays held for about 5 s.
+ */
+export function removeSessionDir(dir: string): Promise<void> {
+  return rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
@@ -145,6 +160,14 @@ export interface RunPrintModeOptions {
   defaultTools?: string[];
   /** Extension CLI flags, as `pi --name=value` sets them, e.g. `subagents-workflow-file`. */
   flags?: Record<string, string>;
+  /**
+   * The parent's session manager. Default: in memory. Pass a file-backed one,
+   * such as `SessionManager.open(file)`, to reopen a session an earlier run
+   * left on disk.
+   */
+  sessionManager?: SessionManager;
+  /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
+  eventBus?: EventBus;
   /** Called once after the real parent session is created and extensions are bound. */
   onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
   /**
@@ -366,6 +389,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     agentDir,
     additionalExtensionPaths: [EXTENSION_PATH, ...(options.extensionPaths ?? [])],
     extensionFactories: options.extensionFactories,
+    eventBus: options.eventBus,
     systemPromptOverride: () => options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     appendSystemPromptOverride: () => [],
     noPromptTemplates: true,
@@ -390,7 +414,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     modelRegistry: modelRegistry as any,
     modelRuntime: modelRuntime as any,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     // Live: real settings so an omitted model resolves to your local default
     // (settingsManager.getDefaultModel) and retries/compaction match your config.
     // Faux: in-memory, deterministic, no disk.
@@ -482,7 +506,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) await removeSessionDir(cwd);
   };
 
   // --- drive the turn under a wall-clock guard ---

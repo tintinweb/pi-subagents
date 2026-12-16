@@ -3,6 +3,7 @@ tsconfig.json
 .vscode/
 .git/
 .gitignore
+.gitattributes
 
 # Documentation
 PLAN.md

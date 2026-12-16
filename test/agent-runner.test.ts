@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
@@ -158,6 +158,7 @@ import {
   setDefaultMaxTurns,
   setGraceTurns,
   setRememberAgents,
+  setSessionLayout,
 } from "../src/agent-runner.js";
 import { setCacheRetention } from "../src/cache-retention.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
@@ -237,6 +238,7 @@ beforeEach(() => {
   // The setting is process-global; a test that flips it must not leak the
   // flip into the next one.
   setRememberAgents(true);
+  setSessionLayout("per-parent");
   settingsManagerGetSessionDir.mockReset();
   settingsManagerGetSessionDir.mockReturnValue(undefined);
   settingsManagerCreate.mockClear();
@@ -601,6 +603,55 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
 
     expect(result.failure).toBe("retries exhausted: 529 overloaded");
     expect(result.text).toBe("new partial"); // this resume's progress, not the prior answer
+  });
+
+  // #494 — an extension inside the child called ctx.abort(): pi ends the run on
+  // an "aborted" turn that no parent stop or turn limit caused.
+  it("flags a final turn aborted from inside the child, with its reason (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard: model mismatch",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("guard: model mismatch");
+  });
+
+  it("flags an aborted final turn that carries no reason (#494)", async () => {
+    const session = sessionEnding({ role: "assistant", content: [], stopReason: "aborted" });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("flags an aborted final turn that left partial text, and keeps the text (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [{ type: "text", text: "half an ans" }], stopReason: "aborted", errorMessage: "aborted",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("aborted");
+    expect(result.responseText).toBe("half an ans");
+  });
+
+  it("resumeAgent flags an aborted resumed turn, not the prior clean one (#494)", async () => {
+    const { session } = createSession("");
+    session.messages.push(
+      { role: "assistant", content: [{ type: "text", text: "PREVIOUS ANSWER" }], stopReason: "stop" },
+    );
+    session.prompt = vi.fn(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "go", { type: "Explore" });
+
+    expect(result.failure).toBe("guard");
+    expect(result.text).toBe("");
   });
 
   it("collector: a toolResult/user message_start no longer wipes collected assistant text", async () => {
@@ -1194,7 +1245,69 @@ describe("agent-runner session persistence", () => {
 
     expect(sessionManagerCreate).toHaveBeenCalledWith(
       "/repo",
-      "/repo/.seams/pi-sessions/seam-plan-reviewer",
+      resolve("/repo", ".seams/pi-sessions/seam-plan-reviewer"),
+      { parentSession: "/sessions/parent.jsonl" },
+    );
+  });
+});
+
+describe("agent-runner session layout", () => {
+  /** The shared ctx, with the session id `per-parent` names the folder after. */
+  const parentCtx = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: vi.fn(() => "parent-id") } } as any;
+
+  beforeEach(() => {
+    settingsManagerGetSessionDir.mockReturnValue("/normal/pi/sessions");
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+  });
+
+  it("creates a child in a folder named after its parent session, beside the parent's file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", join("/sessions", "parent-id"), { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("creates it beside the parent with the flat layout", async () => {
+    setSessionLayout("flat");
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("keeps an agent's own session_dir over the layout", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true, sessionDir: "/agent/own" }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("leaves a child where pi puts it when its parent has no session file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+    const unsaved = { ...parentCtx, sessionManager: { ...parentCtx.sessionManager, getSessionFile: vi.fn(() => undefined) } } as any;
+
+    await runAgent(unsaved, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: undefined });
+  });
+
+  it("puts the copy another parent's resume makes in that parent's folder", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    sessionManagerOpen.mockReturnValueOnce({
+      kind: "reopened-session-manager",
+      getHeader: () => ({ parentSession: "/sessions/original-parent.jsonl" }),
+      getCwd: () => "/child-cwd",
+    });
+
+    await runAgent(parentCtx, "Explore", "carry on", { pi, resumeSessionFile: "/sessions/original-parent-id/explore.jsonl" });
+
+    expect(sessionManagerForkFrom).toHaveBeenCalledWith(
+      "/sessions/original-parent-id/explore.jsonl",
+      "/child-cwd",
+      join("/sessions", "parent-id"),
       { parentSession: "/sessions/parent.jsonl" },
     );
   });
@@ -1382,6 +1495,20 @@ describe("agent-runner child drain", () => {
     const { session } = createSession("ANSWER");
     session.prompt.mockImplementationOnce(async () => {
       session.messages.push({ role: "assistant", content: [], stopReason: "error", errorMessage: "boom" });
+    });
+    const kid = child();
+    const manager = { settledChildren: () => [kid], waitForChild: async () => false };
+
+    await resumeAgent(session as any, "go", { type: "Explore", children: { manager: manager as any, parentAgentId: "p" } });
+
+    expect(session.prompt).toHaveBeenCalledTimes(1);
+    expect(kid.resultConsumed).toBeUndefined();
+  });
+
+  it("does not drain after a final turn aborted from inside the child (#494)", async () => {
+    const { session } = createSession("ANSWER");
+    session.prompt.mockImplementationOnce(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
     });
     const kid = child();
     const manager = { settledChildren: () => [kid], waitForChild: async () => false };
@@ -1804,6 +1931,24 @@ describe("agent-runner master tool allowlist", () => {
       // Reported as a failure, not as a completion holding prose the caller
       // never asked for.
       expect(result.failure).toMatch(/StructuredOutput/);
+    });
+
+    it("does not ask again after the child's own extension aborted the run (#494)", async () => {
+      vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: true }));
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ extensions: true }));
+      vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+      withExtensions({ "/ext/ok.ts": ["ok_ext"] });
+      const { session } = createSession("");
+      createAgentSession.mockResolvedValue({ session });
+      session.prompt.mockImplementation(async () => {
+        session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+      });
+
+      const result = await runAgent(ctx, "Explore", "go", { pi, structuredOutput: STRUCTURED });
+
+      expect(session.prompt).toHaveBeenCalledTimes(1);
+      expect(result.structuredRetried).toBeUndefined();
+      expect(result.failure).toBe("guard");
     });
 
     it("recovers when the second prompt produces the payload", async () => {
@@ -2464,7 +2609,7 @@ describe("parseExtensionsSpec", () => {
   });
   it("resolves a relative path against cwd and adds its canonical name", () => {
     const spec = parseExtensionsSpec(["./rel/foo.ts"], "/work");
-    expect(spec.paths).toEqual(["/work/rel/foo.ts"]);
+    expect(spec.paths).toEqual([resolve("/work", "rel/foo.ts")]);
     expect(spec.names).toEqual(new Set(["foo"]));
   });
   it("keeps an absolute path as-is", () => {

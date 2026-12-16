@@ -12,6 +12,7 @@
  * listener reading it off any `subagents:*` event gets two meanings.
  * (`subagents:usage`'s per-message `usage` predates this rule.)
  */
+import { type AgentRecordEntryData, savedEntryAsNow } from "./agent-record-entry.js";
 import type { AgentRecord } from "./types.js";
 import { getLifetimeTotal, type ReportedUsage, toReportedUsage } from "./usage.js";
 
@@ -40,6 +41,18 @@ export interface SubagentInfo {
   structuredJson?: string;
   /** The agent's pi session file, when the session is persisted. */
   sessionFile?: string;
+  /**
+   * Why a `stopped` agent stopped, when it was not the user or the caller:
+   * `session_end`, stopped by the session shutting down.
+   */
+  stopReason?: "session_end";
+  /**
+   * Built from the session's saved record, not a live one: `subagents:rpc:get`
+   * after the agent left memory, by eviction, a reload or a restart. Counts and
+   * usage were not saved, so `toolUses` reads 0 and `tokens` and `usage` are
+   * absent.
+   */
+  saved?: true;
   /**
    * Display token totals: excludes cacheRead (#38). Omitted when nothing was
    * produced.
@@ -89,8 +102,34 @@ export function toSubagentInfo(record: AgentRecord, now = Date.now()): SubagentI
     ...(record.error !== undefined ? { error: record.error } : {}),
     ...(record.structuredJson !== undefined ? { structuredJson: record.structuredJson } : {}),
     ...(record.sessionFile !== undefined ? { sessionFile: record.sessionFile } : {}),
+    ...(record.stopReason !== undefined ? { stopReason: record.stopReason } : {}),
     ...(total > 0 ? { tokens: { input: u.input, output: u.output, total } } : {}),
     ...(usage !== undefined ? { usage } : {}),
     ...(ownUsage !== undefined ? { ownUsage } : {}),
+  };
+}
+
+/**
+ * A saved `subagents:record` entry as `SubagentInfo`. A lost agent reads as
+ * stopped by the session ending ({@link savedEntryAsNow}), as
+ * `get_subagent_result` reports it.
+ */
+export function savedSubagentInfo(saved: AgentRecordEntryData): SubagentInfo {
+  const entry = savedEntryAsNow(saved);
+  return {
+    id: entry.id,
+    type: entry.type,
+    description: entry.description,
+    status: entry.status,
+    depth: 1,
+    startedAt: entry.startedAt,
+    ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
+    durationMs: entry.completedAt !== undefined ? entry.completedAt - entry.startedAt : 0,
+    toolUses: 0,
+    ...(entry.result !== undefined ? { result: entry.result } : {}),
+    ...(entry.error !== undefined ? { error: entry.error } : {}),
+    ...(entry.sessionFile !== undefined ? { sessionFile: entry.sessionFile } : {}),
+    ...(entry.stopReason !== undefined ? { stopReason: entry.stopReason } : {}),
+    saved: true,
   };
 }
