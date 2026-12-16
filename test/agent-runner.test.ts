@@ -257,6 +257,34 @@ describe("agent-runner final output capture", () => {
     expect(result.responseText).toBe("LOCKED");
   });
 
+  it("calls onBeforeBind synchronously before bindExtensions (#332)", async () => {
+    const { session } = createSession("ANNOUNCED");
+    const order: string[] = [];
+    session.bindExtensions.mockImplementation(async () => { order.push("bindExtensions"); });
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "Explore", "go", {
+      pi,
+      onBeforeBind: (s) => { expect(s).toBe(session); order.push("onBeforeBind"); },
+      onSessionCreated: () => { order.push("onSessionCreated"); },
+    });
+
+    expect(order).toEqual(["onBeforeBind", "bindExtensions", "onSessionCreated"]);
+  });
+
+  it("reaches onBeforeBind but not onSessionCreated when bindExtensions throws (#332)", async () => {
+    const { session } = createSession("X");
+    session.bindExtensions.mockRejectedValue(new Error("bind failed"));
+    createAgentSession.mockResolvedValue({ session });
+    const onBeforeBind = vi.fn();
+    const onSessionCreated = vi.fn();
+
+    await expect(runAgent(ctx, "Explore", "go", { pi, onBeforeBind, onSessionCreated })).rejects.toThrow("bind failed");
+
+    expect(onBeforeBind).toHaveBeenCalledOnce();
+    expect(onSessionCreated).not.toHaveBeenCalled();
+  });
+
   it("binds extensions before prompting", async () => {
     const { session } = createSession("BOUND");
     createAgentSession.mockResolvedValue({ session });

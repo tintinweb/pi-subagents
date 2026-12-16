@@ -1,6 +1,6 @@
 # Driving subagents from another extension
 
-Another pi extension can spawn a subagent, listen for subagent completion, read the result, steer and stop the run — all over the `pi.events` bus, without importing this package directly. Nine request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:steer`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), one per-message usage event (`subagents:usage`), one terminal `subagents:disposed`, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
+Another pi extension can spawn a subagent, listen for subagent completion, read the result, steer and stop the run — all over the `pi.events` bus, without importing this package directly. Nine request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:steer`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), one per-message usage event (`subagents:usage`), three child-session events (`subagents:child:session-created`, `:bound`, `:disposed`), one terminal `subagents:disposed`, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
 
 The thing worth understanding up front is that **the bus is in-process.** Every "RPC" call here is a synchronous `pi.events.emit` into the same event loop, and every reply comes back the same way. That single fact explains most of what follows: why `signal` and the `on*` callbacks work on a spawn payload at all, why a `consume` fired inside a `subagents:completed` handler lands *before* the notification decision has been made, and why none of this survives a real process boundary.
 
@@ -28,6 +28,7 @@ flowchart LR
   I -- "subagents:created / started / completed /<br/>failed / steered / compacted" --> L
   M -- "subagents:usage (per message)" --> L
   M -- "subagents:workflow_started / workflow_settled" --> L
+  I -- "subagents:child:session-created / bound / disposed" --> L
 ```
 
 ## Spawn options
@@ -298,6 +299,19 @@ const active = agents.some((a) =>
   (a.status === "running" || a.status === "queued" || a.settling || a.notificationPending));
 ```
 
+## Child sessions
+
+`subagents:child:session-created`, `subagents:child:bound` and `subagents:child:disposed` announce each agent's pi session to an extension that must recognize a subagent session from inside it. The case they exist for is a permission extension that forwards a child's `ask` prompts to the main session's UI instead of refusing them ([#332](https://github.com/tintinweb/pi-subagents/issues/332)). The channel names and the `sessionId` and `parentSessionId` fields follow the subagent adapter convention that permission extensions already listen for, so they will not be renamed. The rest of the payload is the [agent fields](../README.md#agent-fields): `id` ties the session to the agent's other events.
+
+- **`session-created` fires before the child's extensions load**, synchronously, on the call stack that then loads them. Every extension in the child, including your own extension's instance there, runs its `session_start` after your listener has returned. Register the child in your listener's synchronous prefix: pi's bus does not await listeners, so anything after an `await` may run after the child is already active.
+- **`bound`** fires once the child's extensions have loaded and their `session_start` handlers have run. It is not emitted when loading failed. Use it to check that your extension's instance in the child started; at `session-created` it has not loaded yet, and by `disposed` it has shut down.
+- **`disposed` fires once per `session-created`.** That is when the session is torn down, after the child's own `session_shutdown`: when the agent's record is removed (about ten minutes after it finishes, or at a session start or switch, see [Reading agent state](#reading-agent-state)), or at quit, before `subagents:disposed`. When the run fails while starting up, before the session reaches the agent's record (a failed extension load, for one), it fires as the run fails. It does not fire when a run finishes: a finished agent keeps its session, so a steer, an `@handle` message or `Agent({ resume })` continues it under the same `sessionId` with no new `subagents:child:*` events.
+- **An agent reopened after its record was removed** gets a new `session-created`, with the same `sessionId`, since pi reopens the saved session file. If the old session is still shutting down, its `disposed` is sent first, so the pair never arrives in the wrong order.
+- **`parentSessionId`** is the session that spawned the agent: the main session for a top-level, RPC, scheduled or workflow agent, and the parent agent's own session for a nested one. A permission extension that relays through the middle session handles the nested case. It is omitted when the spawning context reports no session id.
+- **Nothing is announced** for a session without an id, which happens only on a pi build that lacks `AgentSession.sessionId`, nothing for an agent that never got a session (one stopped while queued, or one whose worktree could not be created), and nothing for a session created after this session shut down.
+
+These differ from `subagents:created`, which is about the agent record and is not sent for every spawn (see [Availability](#availability)). Every agent that gets a session sends `subagents:child:session-created`, RPC spawns included. A child whose extensions do not include a permission extension, such as an agent with `isolated: true` or `extensions: false`, still announces itself; a permission extension may then report it as unguarded, which is accurate: its tools run without that extension's checks.
+
 ## Observing workflow runs
 
 A `SubagentWorkflow` run is not an agent, so it has its own two events and two channels, carrying `WorkflowInfo` (`toWorkflowInfo`, `src/workflow-info.ts`), not `SubagentInfo`.
@@ -369,6 +383,7 @@ Everything added since kept version `2`, because each addition left existing cal
 | `workflow-args` | `subagents:workflow_started` and `workflow_get` carry the call's `args` |
 | `workflow-logs` | `workflow_get` returns the script's `log()` lines as `logs` |
 | `saved-records` | `get` and `workflow_get` answer from the session's saved records once an agent or run is no longer in memory (`saved: true`), and both carry `stopReason` |
+| `child-sessions` | `subagents:child:session-created`, `:bound` and `:disposed` fire for every agent's session (see [Child sessions](#child-sessions)) |
 
 Check with `features.includes(...)`. Entries are only ever added, so a feature present today stays present. A reply without `features` comes from an older build. Model scope and stop's ownership check are older than `features` and have no entry.
 
@@ -392,6 +407,7 @@ This document has no test of its own, so it is worth knowing which claims are ac
 | `test/workflow-info.test.ts` | Pure builder | The `WorkflowInfo` / `WorkflowDetail` field sets, omit-not-`undefined`, the `WorkflowAgentInfo` whitelist |
 | `test/rpc-lifecycle-gating.test.ts` | Real extension factory | Nothing wired at factory time, everything once at `session_start`, and live widget activity for RPC spawns ([#142](https://github.com/tintinweb/pi-subagents/issues/142)/[#181](https://github.com/tintinweb/pi-subagents/pull/181)) |
 | `test/rpc-result-consumption.test.ts` | Real delivery path | The notification firing, and not firing, around `consume` |
+| `test/child-session-events.test.ts` | Mocked `runAgent`, real manager and extension factory | The `subagents:child:*` order around binding, the payload, `disposed` on removal, quit and a failed bind, and that it precedes `subagents:disposed` |
 
 Not pinned anywhere, so treat them as descriptions rather than contracts: the `SpawnOptions.cwd` error strings, `subagents:ready`'s `{}` payload, consume's handle resolution, and its missing `workflowId` check.
 

@@ -576,6 +576,11 @@ export interface RunOptions {
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
+  /**
+   * Called synchronously once the session exists, immediately before its extensions
+   * bind, so nothing the child's extensions do in `session_start` can precede it.
+   */
+  onBeforeBind?: (session: AgentSession) => void;
   onSessionCreated?: (session: AgentSession) => void;
   /** Called at the end of each agentic turn with the cumulative count. */
   onTurnEnd?: (turnCount: number) => void;
@@ -1431,6 +1436,9 @@ export async function runAgent(
   // (e.g. loading credentials, setting up state). Tool gating already happened
   // at session construction via the `tools:` allowlist above — no separate
   // post-bind filter is needed. All ExtensionBindings fields are optional.
+  // Synchronously, on this call stack: a permission extension registers the child here,
+  // and must have done so before its own instance loads inside bindExtensions (#332).
+  options.onBeforeBind?.(session);
   await session.bindExtensions({
     onError: (err) => {
       options.onToolActivity?.({

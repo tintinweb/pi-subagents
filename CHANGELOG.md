@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **⚠️ Note — custom subagents now get your AGENTS.md / CLAUDE.md**. A `replace`-mode agent, the default for custom agents, now receives the global and project context files your main session loaded, so its system prompt grows by their size. This includes agents with `isolated: true`, which limits only their tools. Set `no_context_files: true` on an agent that should run without them. An Explore or Plan you ejected earlier lacks this setting; add `no_context_files: true` to keep it running without them.
 
+### Added
+- **New `subagents:child:*` events let extensions track each subagent's pi session**. `session-created`, `bound` and `disposed` announce every agent's session, with its `sessionId`, its parent session and the agent fields. `session-created` arrives before the child's extensions start, so an extension can recognize a subagent session from inside it. One use: a permission extension such as `@gotgenes/pi-permission-system` can forward a subagent's `ask` prompts to your main session instead of refusing them. Details in [docs/rpc.md](docs/rpc.md#child-sessions) ([#508](https://github.com/tintinweb/pi-subagents/pull/508), [#332](https://github.com/tintinweb/pi-subagents/issues/332) — thanks [@kevinkirkup](https://github.com/kevinkirkup))
+
 ### Changed
 - **Custom subagents follow your AGENTS.md / CLAUDE.md, as in Claude Code**. A `replace`-mode agent used to run with none of them, so an agent file copied from Claude Code lost the project's instructions. It now gets the files your main session loaded, also when it works in a worktree or another `cwd`, or is nested. Turn them off per agent with `no_context_files: true` (Claude Code's `omitClaudeMd` also works), or for every subagent by starting pi with `--no-context-files`. Explore and Plan run without them, as in Claude Code, and `append`-mode agents such as `general-purpose` are unchanged.
 

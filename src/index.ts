@@ -646,6 +646,10 @@ export default function (pi: ExtensionAPI) {
     try {
       pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
     } catch { /* stale `pi` after a session replacement */ }
+  }, (event, record, ids) => {
+    // Channel names and the two ids follow the subagent adapter convention that
+    // permission extensions such as @gotgenes/pi-permission-system listen for (#332).
+    pi.events.emit(`subagents:child:${event}`, { ...toSubagentInfo(record), ...ids });
   });
 
   // Expose manager via Symbol.for() global registry for cross-package access.

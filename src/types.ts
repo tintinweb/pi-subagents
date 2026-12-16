@@ -11,6 +11,13 @@ export type { ThinkingLevel };
 /** One loaded AGENTS.md / CLAUDE.md, in the shape pi's system prompt takes it. */
 export type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
 
+/** A child session as `subagents:child:*` announces it (#332). */
+export interface ChildSessionIds {
+  sessionId: string;
+  /** The session that spawned it: the main session, or a nested agent's own. */
+  parentSessionId?: string;
+}
+
 /** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;
 
@@ -235,6 +242,8 @@ export interface AgentRecord {
    */
   stopReason?: "session_end";
   session?: AgentSession;
+  /** Set from `subagents:child:session-created` until `subagents:child:disposed` (#332). */
+  childSession?: ChildSessionIds;
   abortController?: AbortController;
   promise?: Promise<string>;
   /**

@@ -67,6 +67,7 @@ export const FEATURES = [
   "workflow-args",
   "workflow-logs",
   "saved-records",
+  "child-sessions",
 ] as const;
 
 /** Minimal AgentManager interface needed by the spawn/stop/consume RPCs. */
