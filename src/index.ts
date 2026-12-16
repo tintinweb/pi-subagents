@@ -2157,7 +2157,21 @@ Terse command-style prompts produce shallow, generic work.
 
     // ---- Execute ----
 
-    execute: async (toolCallId, callParams, signal, onUpdate, ctx) => {
+    execute: async (toolCallId, rawParams, signal, onUpdate, ctx) => {
+      // `resume` takes what get_subagent_result and steer_subagent take (#503),
+      // resolved to an id here so the branches below see only ids: a live agent
+      // by id, handle or alias, else the session's saved record by the same,
+      // which is what reopening an evicted or reloaded agent needs anyway. Live
+      // first: the branch may not hold a live agent's record (after a tree
+      // navigation). An unknown name passes through and reports as not found.
+      const callParams: typeof rawParams = rawParams.resume === undefined
+        ? rawParams
+        : {
+          ...rawParams,
+          resume: resolveAgentRef(rawParams.resume)?.id
+            ?? findAgentRecordEntry(ctx, rawParams.resume, true)?.id
+            ?? rawParams.resume,
+        };
       // Ensure we have UI context for widget rendering
       widget.setUICtx(ctx.ui as UICtx);
 

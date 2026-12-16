@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Custom subagents follow your AGENTS.md / CLAUDE.md, as in Claude Code**. A `replace`-mode agent used to run with none of them, so an agent file copied from Claude Code lost the project's instructions. It now gets the files your main session loaded, also when it works in a worktree or another `cwd`, or is nested. Turn them off per agent with `no_context_files: true` (Claude Code's `omitClaudeMd` also works), or for every subagent by starting pi with `--no-context-files`. Explore and Plan run without them, as in Claude Code, and `append`-mode agents such as `general-purpose` are unchanged.
 
+### Fixed
+- **`Agent({ resume })` now accepts an agent's name or handle, not just its id**. Resuming by the `name` an agent was given, or by its type handle (`explore`, `explore-2`), answered `Agent not found`, although `steer_subagent` and `get_subagent_result` already accept both. It works for live agents and for agents reopened from their saved session ([#503](https://github.com/tintinweb/pi-subagents/issues/503) — thanks [@kyu-c](https://github.com/kyu-c))
+
 ## [0.27.0] - 2026-12-13
 
 > **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.

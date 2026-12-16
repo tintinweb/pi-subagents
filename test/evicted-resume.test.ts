@@ -19,7 +19,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { AgentManager } from "../src/agent-manager.js";
 import { agentRecordEntryData, worktreeLost } from "../src/agent-record-entry.js";
-import { runAgent } from "../src/agent-runner.js";
+import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import type { AgentRecord } from "../src/types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
@@ -41,6 +41,7 @@ beforeEach(() => {
   sessionFile = join(sessionDir, "child.jsonl");
   writeFileSync(sessionFile, "");
   vi.mocked(runAgent).mockReset();
+  vi.mocked(resumeAgent).mockReset();
 });
 
 afterEach(async () => {
@@ -249,6 +250,116 @@ describe("Agent({ resume }) once the live record is gone", () => {
     const res = await agent({ prompt: "Continue.", resume: "3f1320a7-74ec-422" });
 
     expect(textOf(res)).toContain("Agent not found");
+    expect(runAgent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Agent({ resume }) by name or handle (#503)", () => {
+  // `resume` takes what get_subagent_result and steer_subagent take: the id, or
+  // the agent's handle (its `name` if given, otherwise its type, `explore`).
+
+  it("resumes a live agent by the name it was given", async () => {
+    const branch: any[] = [];
+    settleWith("FIRST-RUN", sessionFile);
+    const { agent } = boot(branch);
+    const id = (await agent({ prompt: "Review the change.", name: "test-agent", run_in_background: false }) as any).details.agentId;
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "RESUMED-RUN" } as any);
+
+    const res = await agent({ prompt: "Continue.", resume: "test-agent", run_in_background: false });
+
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    expect((res as any).details.agentId).toBe(id);
+    expect(textOf(res)).toContain("RESUMED-RUN");
+  });
+
+  it("resumes a live agent by name when the current branch holds no record of it", async () => {
+    // After a tree navigation the branch can lack the saved record while the
+    // manager still holds the agent: the live record must answer on its own.
+    const branch: any[] = [];
+    settleWith("FIRST-RUN", sessionFile);
+    const { agent } = boot(branch);
+    const id = (await agent({ prompt: "Review the change.", name: "test-agent", run_in_background: false }) as any).details.agentId;
+    branch.length = 0;
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "RESUMED-RUN" } as any);
+
+    const res = await agent({ prompt: "Continue.", resume: "test-agent", run_in_background: false });
+
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    expect((res as any).details.agentId).toBe(id);
+  });
+
+  it("resumes a live agent by its type handle", async () => {
+    const branch: any[] = [];
+    settleWith("FIRST-RUN", sessionFile);
+    const { agent } = boot(branch);
+    const id = (await agent({ prompt: "Review the change.", run_in_background: false }) as any).details.agentId;
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "RESUMED-RUN" } as any);
+
+    const res = await agent({ prompt: "Continue.", resume: "explore", run_in_background: false });
+
+    expect((res as any).details.agentId).toBe(id);
+    expect(textOf(res)).toContain("RESUMED-RUN");
+  });
+
+  it("reopens an agent the cleanup evicted in this activation, by name", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "Date"] });
+    const branch: any[] = [];
+    settleWith("FIRST-RUN", sessionFile);
+    const { agent, manager } = boot(branch);
+    const id = (await agent({ prompt: "Review the change.", name: "test-agent", run_in_background: false }) as any).details.agentId;
+    vi.advanceTimersByTime(11 * 60_000);
+    expect(manager.getRecord(id)).toBeUndefined();
+
+    settleWith("RESUMED-RUN", sessionFile);
+    const res = await agent({ prompt: "Continue.", resume: "test-agent", run_in_background: false });
+
+    const options = vi.mocked(runAgent).mock.lastCall![3] as any;
+    expect(options.resumeSessionFile).toBe(sessionFile);
+    expect(options.agentId).toBe(id);
+    expect(textOf(res)).toContain("RESUMED-RUN");
+  });
+
+  it("reopens an agent from its saved record after a reload, by name", async () => {
+    const branch: any[] = [];
+    settleWith("FIRST-RUN", sessionFile);
+    const first = boot(branch);
+    const id = (await first.agent({ prompt: "Review the change.", name: "test-agent", run_in_background: false }) as any).details.agentId;
+    await first.lifecycle.get("session_shutdown")?.();
+    delete (globalThis as any)[MANAGER_KEY];
+
+    settleWith("RESUMED-RUN", sessionFile);
+    const { agent } = boot(branch);
+    const res = await agent({ prompt: "Continue.", resume: "test-agent", run_in_background: false });
+
+    const options = vi.mocked(runAgent).mock.lastCall![3] as any;
+    expect(options.resumeSessionFile).toBe(sessionFile);
+    expect(options.agentId).toBe(id);
+    expect(textOf(res)).toContain("RESUMED-RUN");
+  });
+
+  it("reopens an agent from its saved record after a reload, by its type handle", async () => {
+    const branch: any[] = [];
+    const id = await finishedAgent(branch);
+
+    settleWith("RESUMED-RUN", sessionFile);
+    const { agent } = boot(branch);
+    const res = await agent({ prompt: "Continue.", resume: "explore", run_in_background: false });
+
+    expect(runAgent).toHaveBeenCalledTimes(2);
+    const options = vi.mocked(runAgent).mock.lastCall![3] as any;
+    expect(options.resumeSessionFile).toBe(sessionFile);
+    expect(options.agentId).toBe(id);
+    expect(textOf(res)).toContain("RESUMED-RUN");
+  });
+
+  it("reports a name nothing answers to as not found, under that name", async () => {
+    const branch: any[] = [];
+    await finishedAgent(branch);
+
+    const { agent } = boot(branch);
+    const res = await agent({ prompt: "Continue.", resume: "nobody" });
+
+    expect(textOf(res)).toBe(`Agent not found: "nobody". It may have been cleaned up.`);
     expect(runAgent).toHaveBeenCalledTimes(1);
   });
 });
