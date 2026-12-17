@@ -299,10 +299,14 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       let model = ctx.model;
       const config = getAgentConfig(dispatch.type);
       const modelInput = request.model ?? config?.model;
+      // The definition's pin, when it cannot run: the card shows it beside the
+      // parent's model the child fell back to (#480).
+      let unresolvedPin: string | undefined;
       if (modelInput !== undefined) {
         const resolved = resolveModel(modelInput, ctx.modelRegistry);
         if (typeof resolved === "string") {
           if (request.model !== undefined) return { ok: false, error: resolved };
+          unresolvedPin = modelInput;
         } else {
           model = resolved;
         }
@@ -419,13 +423,13 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
             // nothing for it to compare against, so a level pi clamped would be
             // indistinguishable from one that was honoured.
             //
-            // Only the level. #182's other half — a caller parameter an agent
-            // file outranked — cannot arise here: this path resolves
-            // `request.model ?? config?.model`, so the script always wins and
-            // therefore always got what it asked for. Seeding a `requestedModel`
-            // would describe a precedence this path does not have.
+            // #182's other half — a caller parameter an agent file outranked —
+            // cannot arise here: this path resolves `request.model ??
+            // config?.model`, so the script always wins. The only model to
+            // disclose is a definition's pin that could not run.
             invocation: {
               ...(request.effort !== undefined ? { thinking: request.effort as ThinkingLevel } : {}),
+              ...(unresolvedPin !== undefined ? { requestedModel: unresolvedPin } : {}),
             },
             // Fires once the child's session exists, which is where the model
             // and the clamped thinking level first become knowable.

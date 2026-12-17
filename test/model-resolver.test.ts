@@ -137,8 +137,199 @@ describe("resolveModel", () => {
       expect(resolveModel("anthropic/claude-haiku-4-5", makeRegistry([gatewayHaiku, anthropicHaiku]))).toEqual(anthropicHaiku);
     });
 
+    it("prefers the named provider when it has the model under another spelling", () => {
+      // A dated pin skips the exact match, so the preference is the ranking's.
+      expect(resolveModel("anthropic/claude-haiku-4-5-20251001", makeRegistry([gatewayHaiku, anthropicHaiku]))).toEqual(
+        anthropicHaiku,
+      );
+    });
+
     it("still errors when no provider has the model", () => {
       expect(typeof resolveModel("anthropic/nonexistent-xyz", makeRegistry([gatewayHaiku]))).toBe("string");
+    });
+  });
+
+  describe("a registered model id resolves only to the same model (#480)", () => {
+    // A pinned provider that is registered but has no auth must not hand the
+    // caller a different model from an unrelated provider: the loose bare-id
+    // retry scored "glm-5.3-flash:cloud" as a substring match for "glm-5.3" and
+    // reported the substitution as a successful resolution.
+    const pinned = { id: "glm-5.3", name: "GLM 5.3", provider: "opencode-go" };
+    const flash = { id: "glm-5.3-flash:cloud", name: "GLM 5.3 Flash", provider: "ollama-cloud" };
+
+    it("errors instead of resolving a registered pin to another provider's model", () => {
+      const result = resolveModel("opencode-go/glm-5.3", makeRegistry([pinned, flash], [flash]));
+      expect(typeof result).toBe("string");
+      expect(result).toContain('Model not found: "opencode-go/glm-5.3"');
+      expect(result).toContain("registered but not available");
+      // The refused candidate is named, so the reader sees what nearly ran.
+      expect(result).toContain('A different model, "ollama-cloud/glm-5.3-flash:cloud"');
+    });
+
+    it("still accepts the same id under another provider", () => {
+      const gateway = { id: "glm-5.3", name: "GLM 5.3", provider: "ollama-cloud" };
+      expect(resolveModel("opencode-go/glm-5.3", makeRegistry([pinned, gateway], [gateway]))).toEqual(gateway);
+    });
+
+    it("still accepts a gateway-path pin onto the vendor's bare id", () => {
+      // Gateway catalogs namespace ids by vendor (OpenRouter serves Claude as
+      // "anthropic/claude-sonnet-4"), so the same model reaches the check with a
+      // vendor prefix on one side only.
+      const vendor = { id: "claude-sonnet-4", name: "Claude Sonnet 4", provider: "anthropic" };
+      const gateway = {
+        id: "anthropic/claude-sonnet-4",
+        name: "Anthropic: Claude Sonnet 4",
+        provider: "openrouter",
+      };
+      expect(resolveModel("openrouter/anthropic/claude-sonnet-4", makeRegistry([gateway, vendor], [vendor]))).toEqual(
+        vendor,
+      );
+    });
+
+    it("still accepts a vendor pin onto the gateway's vendor-prefixed id", () => {
+      const gateway = {
+        id: "anthropic/claude-sonnet-4.6",
+        name: "Anthropic: Claude Sonnet 4.6",
+        provider: "openrouter",
+      };
+      const vendor = { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" };
+      expect(resolveModel("anthropic/claude-sonnet-4-6", makeRegistry([vendor, gateway], [gateway]))).toEqual(gateway);
+    });
+
+    it("still accepts a dated pin resolving to the same undated id under another provider", () => {
+      const gateway = { id: "claude-haiku-4-5", name: "Claude Haiku", provider: "openrouter" };
+      expect(resolveModel("anthropic/claude-haiku-4-5-20251001", makeRegistry([gateway]))).toEqual(gateway);
+    });
+
+    it("still accepts a fuzzy name under another provider when the named provider is absent", () => {
+      const gateway = { id: "claude-haiku-4-5", name: "Claude Haiku", provider: "openrouter" };
+      expect(resolveModel("anthropic/haiku", makeRegistry([gateway]))).toEqual(gateway);
+    });
+
+    it("does not claim another provider's model is a registered-but-unavailable pin", () => {
+      // "glm-5.3" is registered under a provider the caller never named, so the
+      // reason must report the refused candidate without asserting that the
+      // named provider holds the model.
+      const result = resolveModel("nowhere/glm-5.3", makeRegistry([pinned, flash], [flash]));
+      expect(typeof result).toBe("string");
+      expect(result).not.toContain("registered but not available");
+      expect(result).toContain('A different model, "ollama-cloud/glm-5.3-flash:cloud"');
+    });
+
+    it("refuses a lookalike for a registered id named without a provider", () => {
+      // The bare spelling is the same request: "glm-5.3" names a registered
+      // model, so "glm-5.3-flash:cloud" must not stand in for it.
+      const result = resolveModel("glm-5.3", makeRegistry([pinned, flash], [flash]));
+      expect(typeof result).toBe("string");
+      expect(result).toContain("registered but not available");
+      expect(result).toContain('A different model, "ollama-cloud/glm-5.3-flash:cloud"');
+    });
+
+    it("resolves a registered id named without a provider under any provider that serves it", () => {
+      const gateway = { id: "glm-5.3", name: "GLM 5.3", provider: "ollama-cloud" };
+      expect(resolveModel("glm-5.3", makeRegistry([pinned, flash, gateway], [flash, gateway]))).toEqual(gateway);
+    });
+
+    it("refuses a same-provider lookalike for a registered id", () => {
+      // The rule holds whichever provider offers the lookalike.
+      const mini = { id: "gpt-4o-mini", name: "GPT 4o mini", provider: "openai" };
+      const exact = { id: "gpt-4o", name: "GPT 4o", provider: "openai" };
+      const result = resolveModel("openai/gpt-4o", makeRegistry([exact, mini], [mini]));
+      expect(typeof result).toBe("string");
+      expect(result).toContain("registered but not available");
+      expect(result).toContain('A different model, "openai/gpt-4o-mini"');
+    });
+
+    it("keeps a dated pin on its own snapshot when another snapshot is also available", () => {
+      const older = { id: "claude-haiku-4-5-20250101", name: "Claude Haiku 4.5", provider: "anthropic" };
+      const pinnedSnapshot = { id: "claude-haiku-4-5-20251001", name: "Claude Haiku 4.5", provider: "anthropic" };
+      expect(resolveModel("claude-haiku-4-5-20251001", makeRegistry([older, pinnedSnapshot]))).toEqual(pinnedSnapshot);
+    });
+  });
+
+  describe("a registered model id matches the same model in each provider's spelling", () => {
+    // Spellings copied from pi's catalog. A user with only one of these
+    // providers authenticated must still get the model a vendor pin names.
+    const anthropicHaiku = { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" };
+    const bedrockHaiku = {
+      id: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      name: "Claude Haiku 4.5",
+      provider: "amazon-bedrock",
+    };
+    const anthropicOpus = { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" };
+    const bedrockOpus = { id: "global.anthropic.claude-opus-4-6-v1", name: "Claude Opus 4.6", provider: "amazon-bedrock" };
+    const copilotHaiku = { id: "claude-haiku-4.5", name: "Claude Haiku 4.5", provider: "github-copilot" };
+    const openrouterNova = { id: "amazon/nova-lite-v1", name: "Amazon: Nova Lite", provider: "openrouter" };
+    const bedrockNova = { id: "amazon.nova-lite-v1:0", name: "Nova Lite", provider: "amazon-bedrock" };
+    const catalog = [anthropicHaiku, bedrockHaiku, anthropicOpus, bedrockOpus, copilotHaiku, openrouterNova, bedrockNova];
+    const only = (...available: typeof catalog) => makeRegistry(catalog, available);
+
+    it("reaches Bedrock's region-prefixed, API-versioned id", () => {
+      expect(resolveModel("anthropic/claude-haiku-4-5", only(bedrockHaiku))).toEqual(bedrockHaiku);
+      expect(resolveModel("claude-haiku-4-5", only(bedrockHaiku))).toEqual(bedrockHaiku);
+    });
+
+    it("reaches Bedrock's id whose API version has no minor part", () => {
+      expect(resolveModel("anthropic/claude-opus-4-6", only(bedrockOpus))).toEqual(bedrockOpus);
+    });
+
+    it("prefers Bedrock's global profile over a geography-bound one", () => {
+      // Catalog order. "au." etc. are invokable only from their own regions.
+      const variants = ["au", "eu", "global", "in", "jp", "us"].map(r => ({
+        id: `${r}.anthropic.claude-opus-5`,
+        name: "Claude Opus 5",
+        provider: "amazon-bedrock",
+      }));
+      const anthropicOpus5 = { id: "claude-opus-5", name: "Claude Opus 5", provider: "anthropic" };
+      expect(resolveModel("anthropic/claude-opus-5", makeRegistry([anthropicOpus5, ...variants], variants))).toEqual(
+        variants[2],
+      );
+    });
+
+    it("prefers Bedrock's unprefixed id over a geography-bound one", () => {
+      const au = { id: "au.anthropic.claude-haiku-4-5-20251001-v1:0", name: "Claude Haiku 4.5", provider: "amazon-bedrock" };
+      const plain = { id: "anthropic.claude-haiku-4-5-20251001-v1:0", name: "Claude Haiku 4.5", provider: "amazon-bedrock" };
+      expect(resolveModel("anthropic/claude-haiku-4-5", makeRegistry([anthropicHaiku, au, plain], [au, plain]))).toEqual(plain);
+    });
+
+    it("keeps a version that is part of the model's name elsewhere", () => {
+      // Nova's "-v1" is in OpenRouter's id; Bedrock adds ":0".
+      expect(resolveModel("openrouter/amazon/nova-lite-v1", only(bedrockNova))).toEqual(bedrockNova);
+    });
+
+    it("reaches Copilot's dotted id", () => {
+      expect(resolveModel("anthropic/claude-haiku-4-5", only(copilotHaiku))).toEqual(copilotHaiku);
+    });
+
+    it("treats a version suffix as a different model outside Bedrock's spelling", () => {
+      const v3 = { id: "recraft-v3", name: "Recraft V3", provider: "openrouter" };
+      const v4 = { id: "recraft-v4", name: "Recraft V4", provider: "openrouter" };
+      expect(typeof resolveModel("openrouter/recraft-v3", makeRegistry([v3, v4], [v4]))).toBe("string");
+    });
+
+    it("still refuses a Bedrock lookalike", () => {
+      const flash = { id: "zai.glm-5.3-flash-v1:0", name: "GLM 5.3 Flash", provider: "amazon-bedrock" };
+      const pinned = { id: "glm-5.3", name: "GLM 5.3", provider: "opencode-go" };
+      expect(typeof resolveModel("opencode-go/glm-5.3", makeRegistry([pinned, flash], [flash]))).toBe("string");
+    });
+  });
+
+  describe("not-found reason names a pin whose provider has no auth", () => {
+    it("separates a registered-but-unavailable pin from a model nobody has", () => {
+      // opus and haiku have auth, sonnet does not.
+      const available = [MODELS[0], MODELS[2]];
+      const result = resolveModel("anthropic/claude-sonnet-4-6", makeRegistry(MODELS, available));
+      expect(typeof result).toBe("string");
+      expect(result).toContain('Model not found: "anthropic/claude-sonnet-4-6"');
+      expect(result).toContain("registered but not available");
+    });
+
+    it("keeps the bare message when no registry holds the pin", () => {
+      // The prefix and shape are an RPC reply-envelope contract (docs/rpc.md).
+      const result = resolveModel("anthropic/does-not-exist", makeRegistry(MODELS));
+      expect(result).toBe(
+        `Model not found: "anthropic/does-not-exist".\n\nAvailable models:\n${MODELS.map(m => `  ${m.provider}/${m.id}`).sort().join("\n")}`,
+      );
     });
   });
 

@@ -33,40 +33,61 @@ export function describeModel(
 }
 
 /**
- * Resolve a model string to a Model instance.
- * Tries exact match first ("provider/modelId"), then fuzzy match against all available models.
- * Returns the Model on success, or an error message string on failure.
+ * The spellings one model id is matched by: lowercase, `.` read as `-`, a
+ * trailing `-YYYYMMDD` date stamp dropped, and only the last path segment, since
+ * gateway catalogs carry the vendor inside the id (OpenRouter serves Claude as
+ * "anthropic/claude-sonnet-4").
+ *
+ * Bedrock spells ids as `[region.]vendor.model-vN:M`
+ * ("us.anthropic.claude-haiku-4-5-20251001-v1:0"). After its prefix the id
+ * counts as is, without `:M`, and without `-vN[:M]`: the suffix is an API
+ * version for Claude ("claude-opus-4-6-v1") but part of the name for Nova
+ * (OpenRouter's "amazon/nova-lite-v1"). Only that prefix unlocks the suffix
+ * forms, so "recraft-v3" and "recraft-v4" stay distinct elsewhere.
  */
-export function resolveModel(
-  input: string,
-  registry: ModelRegistry,
-): any | string {
-  // Available models (those with auth configured)
-  const all = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
-  const availableSet = new Set(all.map(m => `${m.provider}/${m.id}`.toLowerCase()));
+function idForms(id: string): Set<string> {
+  const lower = id.toLowerCase();
+  const bedrockPrefix = /^(?:[a-z]+\.)+(?=[a-z])/.exec(lower);
+  const base = bedrockPrefix ? lower.slice(bedrockPrefix[0].length) : lower;
+  const raw = bedrockPrefix ? [base, base.replace(/:\d+$/, ""), base.replace(/-v\d+(?::\d+)?$/, "")] : [base];
+  return new Set(
+    raw.map(s => {
+      const n = s.replace(/\./g, "-").replace(/-\d{8}$/, "");
+      return n.slice(n.lastIndexOf("/") + 1);
+    }),
+  );
+}
 
-  // 1. Exact match: "provider/modelId" — only if available (has auth)
-  const slashIdx = input.indexOf("/");
-  if (slashIdx !== -1) {
-    const provider = input.slice(0, slashIdx);
-    const modelId = input.slice(slashIdx + 1);
-    if (availableSet.has(input.toLowerCase())) {
-      const found = registry.find(provider, modelId);
-      if (found) return found;
-    }
-  }
+/**
+ * True when two model ids name the same model under some spelling each (see
+ * {@link idForms}). A version suffix is not a spelling: "glm-5.3" and
+ * "glm-5.3-flash" stay distinct, and so do `:cloud`-style tags.
+ *
+ * Narrower than the fuzzy tiers on purpose — those also match on display name
+ * and on their all-parts rule. This answers only "is this the same model?", never
+ * "is this a close enough name?". It decides both whether an input names a
+ * registered model and which available models may serve it, so the two cannot
+ * disagree.
+ */
+function sameModelId(a: string, b: string): boolean {
+  const formsOfB = idForms(b);
+  return [...idForms(a)].some(f => formsOfB.has(f));
+}
 
-  // 2. Fuzzy match against available models. Normalize separators so cosmetic
-  // punctuation differences still match — e.g. "claude-haiku-4.5" and
-  // "claude-haiku-4-5" (dot vs dash in the version) resolve to the same model.
-  const normalize = (s: string) => s.toLowerCase().replace(/\./g, "-");
+/** Lowercase, `.` read as `-`: "claude-haiku-4.5" and "claude-haiku-4-5" compare equal. */
+const normalize = (s: string) => s.toLowerCase().replace(/\./g, "-");
+
+/**
+ * The best fuzzy match for a model name among `models`, or undefined below the
+ * accept threshold. Prefers exact id > id contains > name contains > all parts
+ * present somewhere.
+ */
+function fuzzyMatch(input: string, models: readonly ModelEntry[]): ModelEntry | undefined {
   const query = normalize(input);
-
-  // Score each model: prefer exact id match > id contains > name contains > provider+id contains
   let bestMatch: ModelEntry | undefined;
   let bestScore = 0;
 
-  for (const m of all) {
+  for (const m of models) {
     const id = normalize(m.id);
     const name = normalize(m.name);
     const full = normalize(`${m.provider}/${m.id}`);
@@ -95,24 +116,88 @@ export function resolveModel(
     }
   }
 
-  if (bestMatch && bestScore >= 20) {
-    const found = registry.find(bestMatch.provider, bestMatch.id);
+  return bestScore >= 20 ? bestMatch : undefined;
+}
+
+/**
+ * Resolve a model string to a Model instance.
+ * Returns the Model on success, or an error message string on failure.
+ *
+ * What the input names decides how loosely it matches:
+ * - A registered model id ("glm-5.3", "anthropic/claude-haiku-4-5-20251001"),
+ *   with or without a provider, asks for that model. Only the same model
+ *   resolves (see {@link sameModelId}), under the named provider when it is
+ *   available, else under any provider. A lookalike ("glm-5.3-flash") never
+ *   stands in for it: the caller gets "Model not found" instead of a run on a
+ *   model it did not ask for (#480).
+ * - Anything else ("haiku", "Opus 4.6") is a fuzzy name: the best match under
+ *   the named provider, else under any provider.
+ */
+export function resolveModel(
+  input: string,
+  registry: ModelRegistry,
+): any | string {
+  // Available models (those with auth configured)
+  const all = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
+  const slashIdx = input.indexOf("/");
+  const namedProvider = slashIdx === -1 ? undefined : input.slice(0, slashIdx).toLowerCase();
+  const requestedId = slashIdx === -1 ? input : input.slice(slashIdx + 1);
+
+  // 1. Exact match: "provider/modelId" — only if available (has auth)
+  if (slashIdx !== -1 && all.some(m => `${m.provider}/${m.id}`.toLowerCase() === input.toLowerCase())) {
+    const found = registry.find(input.slice(0, slashIdx), requestedId);
     if (found) return found;
   }
 
-  // 3. Provider fallback: a "provider/modelId" query that didn't match under the
-  // named provider (exact or fuzzy above) retries against all providers. The
-  // named provider is preferred when present; this only kicks in when it isn't,
-  // so the same model from another provider beats falling back to "inherit".
-  if (slashIdx !== -1) {
-    const bare = resolveModel(input.slice(slashIdx + 1), registry);
-    if (typeof bare !== "string") return bare;
+  // 2. A registered model id: the same model only. The catalog includes
+  // providers without auth, so a pin whose provider is out of auth still counts
+  // as a request for that model rather than a fuzzy name.
+  const catalog = registry.getAll() as ModelEntry[];
+  const isNamed = (m: ModelEntry) => m.provider.toLowerCase() === namedProvider;
+  const registeredUnder = catalog.filter(m => sameModelId(requestedId, m.id));
+  if (registeredUnder.length > 0) {
+    // Named provider first; then the exact spelling, so a dated pin keeps its
+    // own snapshot when another snapshot of the model is also available; then
+    // not a Bedrock geography profile ("au.", "apac."), which is invokable only
+    // from its own regions, unlike `global.` or an unprefixed id.
+    const geographyBound = (id: string) => /^[a-z]{2,4}\.[a-z]+\./i.test(id);
+    const rank = (m: ModelEntry) =>
+      (isNamed(m) ? 0 : 4) + (normalize(m.id) === normalize(requestedId) ? 0 : 2) + (geographyBound(m.id) ? 1 : 0);
+    const same = all.filter(m => sameModelId(requestedId, m.id)).sort((a, b) => rank(a) - rank(b));
+    for (const m of same) {
+      const found = registry.find(m.provider, m.id);
+      if (found) return found;
+    }
+    // Why it failed, after the load-bearing prefix: RPC consumers match on
+    // 'Model not found: "<input>".' (docs/rpc.md).
+    const carried = namedProvider === undefined || registeredUnder.some(isNamed);
+    const lookalike = fuzzyMatch(input, all) ?? (slashIdx !== -1 ? fuzzyMatch(requestedId, all) : undefined);
+    const reasons = [
+      carried
+        ? `"${input}" is registered but not available: no provider with auth configured serves it, or auth was configured after this session started.`
+        : "",
+      lookalike ? `A different model, "${lookalike.provider}/${lookalike.id}", is available and is not a substitute.` : "",
+    ].filter(Boolean);
+    return notFound(input, all, reasons);
   }
 
-  // 4. No match — list available models
-  const modelList = all
+  // 3. A fuzzy name: under the named provider first (the provider is part of
+  // the query), then the bare name against every provider.
+  const match = fuzzyMatch(input, all) ?? (slashIdx !== -1 ? fuzzyMatch(requestedId, all) : undefined);
+  if (match) {
+    const found = registry.find(match.provider, match.id);
+    if (found) return found;
+  }
+
+  return notFound(input, all, []);
+}
+
+/** The "Model not found" message: the input, why (if known), and what is available. */
+function notFound(input: string, available: readonly ModelEntry[], reasons: string[]): string {
+  const reason = reasons.length ? `\n\n${reasons.join(" ")}` : "";
+  const modelList = available
     .map(m => `  ${m.provider}/${m.id}`)
     .sort()
     .join("\n");
-  return `Model not found: "${input}".\n\nAvailable models:\n${modelList}`;
+  return `Model not found: "${input}".${reason}\n\nAvailable models:\n${modelList}`;
 }
