@@ -21,6 +21,7 @@ import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
 import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, findAgentRecordEntry, findLostAgentEntries, latestAgentRecordEntries, NOTIFICATION_MESSAGE_TYPE, reopenTarget, savedEntryAsNow } from "./agent-record-entry.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, getSessionLayout, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, setSessionLayout, steerAgent } from "./agent-runner.js";
+import { AGENT_TOOL_ENTRY_TYPE, type AgentToolEntryData, latestAgentToolEntry, planAgentToolSurface } from "./agent-tool-switch.js";
 import { formatAgentTypeList, getAgentConfig, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, getToolDescriptionMode, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent, setToolDescriptionMode } from "./agent-types.js";
 import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
 import { inChildSessionContext } from "./child-context.js";
@@ -39,6 +40,7 @@ import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, 
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
+  type AgentToolExposureMode,
   applyAndEmitLoaded,
   applySettings,
   defaultSettingsScope,
@@ -124,6 +126,10 @@ const BACKGROUND_HINT_DELAY_MS = 2000;
 
 /** Above this many lost agents, one summary replaces the per-agent notices (Claude Code's cap). */
 const LOST_AGENT_NOTICE_LIMIT = 20;
+
+/** What turning the Agent tool switch (#235) off or on tells the user. */
+const AGENT_TOOL_OFF_MESSAGE = "The model can no longer call the Agent tool; workflows, running agents and @mentions still work";
+const AGENT_TOOL_ON_MESSAGE = "The model can call the Agent tool again";
 
 /** Format an agent's lifetime token total, or "" when zero. */
 function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
@@ -1065,8 +1071,13 @@ export default function (pi: ExtensionAPI) {
     // extension factory has run, so this is the earliest point the real value
     // exists. Detached inside — a workflow must not hold up session startup.
     resolveWorkflowCollisions(ctx);
+    applyAgentToolSwitch(ctx);
     runWorkflowFlag(ctx);
   });
+
+  // pi restores the branch's saved tool set on tree navigation, and the branch
+  // may carry a different switch entry.
+  pi.on("session_tree", (_event, ctx) => { applyAgentToolSwitch(ctx); });
 
   // Start a mentioned agent the direct way. runAgent resolves model, thinking,
   // max turns and `isolated` from the agent's own config when the spawn omits
@@ -1539,6 +1550,10 @@ export default function (pi: ExtensionAPI) {
     reloadCustomAgents(); // re-register with new setting
   }
 
+  // The `agentToolExposure` setting (#235). A session's own `/agents tool on|off`
+  // choice is kept in its switch entry and wins; see agent-tool-switch.ts.
+  let agentToolExposure: AgentToolExposureMode = "on";
+
   let workflowToolExposure: WorkflowToolExposureMode = "inline";
   function getWorkflowToolExposure(): WorkflowToolExposureMode { return workflowToolExposure; }
 
@@ -1793,6 +1808,13 @@ export default function (pi: ExtensionAPI) {
     setDisableDefaultAgents: setDisableDefaultAgents,
     setToolDescriptionMode: setToolDescriptionMode,
     setWorkflowToolExposure: (mode) => { workflowToolExposure = mode; },
+    // Loading at startup runs before any session, and session_start applies it
+    // then. Afterwards (the Settings row, Del) it applies at once, replacing
+    // this session's own `/agents tool` choice.
+    setAgentToolExposure: (mode) => {
+      agentToolExposure = mode;
+      if (currentCtx) applyAgentToolSwitch(currentCtx, { disabled: undefined });
+    },
     setFleetView: setFleetViewEnabled,
     setAgentMentions: setAgentMentionMode,
     setRememberAgents,
@@ -3258,6 +3280,50 @@ Terse command-style prompts produce shallow, generic work.
   }
 
   /**
+   * Bring the main model's tools in line with the Agent tool switch (#235) and
+   * record what it withholds in the session. `session` sets the session's own
+   * choice; `{ disabled: undefined }` clears it, so the setting applies again.
+   *
+   * Returns whether the model has the Agent tool afterwards, or `undefined` if
+   * a pi call threw: best-effort, like the collision check, since a switch
+   * that took the session down would be worse than one that did not apply.
+   */
+  /** The Settings row's note when this session overrides the setting with `/agents tool`. */
+  function agentToolSessionNote(ctx: ExtensionContext): string {
+    try {
+      const disabled = latestAgentToolEntry(ctx.sessionManager.getBranch())?.disabled;
+      return disabled === undefined ? "" : `. This session: ${disabled ? "off" : "on"} (/agents tool), until this setting changes`;
+    } catch {
+      return "";
+    }
+  }
+
+  function applyAgentToolSwitch(ctx: ExtensionContext, session?: { disabled: boolean | undefined }): boolean | undefined {
+    try {
+      const entry = latestAgentToolEntry(ctx.sessionManager.getBranch());
+      const override = session ? session.disabled : entry?.disabled;
+      const before = pi.getActiveTools();
+      const plan = planAgentToolSurface({
+        active: before,
+        disabled: override ?? agentToolExposure === "off",
+        withheld: entry?.withheld ?? false,
+        registered: pi.getAllTools().some((tool) => tool.name === SUBAGENT_TOOL_NAMES.AGENT),
+      });
+      if (plan.active.length !== before.length) pi.setActiveTools(plan.active);
+
+      if (override !== entry?.disabled || plan.withheld !== (entry?.withheld ?? false)) {
+        pi.appendEntry<AgentToolEntryData>(AGENT_TOOL_ENTRY_TYPE, {
+          ...(override !== undefined && { disabled: override }),
+          withheld: plan.withheld,
+        });
+      }
+      return pi.getActiveTools().includes(SUBAGENT_TOOL_NAMES.AGENT);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * `--subagents-workflow-file=<path>` — run a script at startup, with no LLM
    * round-trip deciding whether to call the tool.
    *
@@ -3606,6 +3672,7 @@ Terse command-style prompts produce shallow, generic work.
       disableDefaultAgents: isDefaultsDisabled(),
       toolDescriptionMode: getToolDescriptionMode(),
       workflowToolExposure: getWorkflowToolExposure(),
+      agentToolExposure,
       fleetView: isFleetViewEnabled(),
       agentMentions: getAgentMentionMode(),
       rememberAgents: getRememberAgents(),
@@ -3851,6 +3918,16 @@ Terse command-style prompts produce shallow, generic work.
             "Scripted workflows, on unless another extension provides a workflow tool "
             + "(off keeps the SubagentWorkflow tool out of the tool spec; applies on next pi session)",
           currentValue: isWorkflowsEnabled() ? "on" : "off",
+          values: ["on", "off"],
+        },
+        {
+          id: "agentToolExposure",
+          label: "Agent tool exposure",
+          description:
+            "Whether the model gets the Agent tool: on (default) or off (the model can't start agents itself; "
+            + "workflows, @type mentions and running agents still work). /agents tool on|off for one session. Applies now"
+            + agentToolSessionNote(ctx),
+          currentValue: agentToolExposure,
           values: ["on", "off"],
         },
         {
@@ -4107,6 +4184,9 @@ Terse command-style prompts produce shallow, generic work.
         const enabled = value === "on";
         setDisableDefaultAgents(enabled);
         notifyApplied(ctx, target, `Default agents ${enabled ? "disabled" : "enabled"}. Tool spec change takes effect on next pi session.`);
+      } else if (id === "agentToolExposure") {
+        settingsAppliers.setAgentToolExposure(value === "off" ? "off" : "on");
+        notifyApplied(ctx, target, agentToolExposure === "off" ? AGENT_TOOL_OFF_MESSAGE : AGENT_TOOL_ON_MESSAGE);
       } else if (id === "fallbackSubagent") {
         setFallbackSubagent(value);
         notifyApplied(
@@ -4319,6 +4399,22 @@ Terse command-style prompts produce shallow, generic work.
   });
   pi.registerCommand("agents", {
     description: "Manage agents",
-    handler: async (_args, ctx) => { await showAgentsMenu(ctx); },
+    handler: async (args, ctx) => {
+      const words = args.trim().split(/\s+/).filter(Boolean);
+      if (words.length === 0) {
+        await showAgentsMenu(ctx);
+        return;
+      }
+      // `/agents tool on|off`: the Agent tool switch for this session only (#235).
+      if (words.length === 2 && words[0] === "tool" && (words[1] === "on" || words[1] === "off")) {
+        const hasAgentTool = applyAgentToolSwitch(ctx, { disabled: words[1] === "off" });
+        if (hasAgentTool === undefined) ctx.ui.notify("Couldn't change the model's tools.", "warning");
+        else if (words[1] === "off") ctx.ui.notify(`${AGENT_TOOL_OFF_MESSAGE} (this session)`, "info");
+        else if (hasAgentTool) ctx.ui.notify(`${AGENT_TOOL_ON_MESSAGE} (this session)`, "info");
+        else ctx.ui.notify("The Agent tool isn't available in this session (--tools or --exclude-tools left it out).", "warning");
+        return;
+      }
+      ctx.ui.notify("Usage: /agents, or /agents tool on|off", "warning");
+    },
   });
 }

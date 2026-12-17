@@ -605,6 +605,15 @@ describe("settings persistence", () => {
       expect(loadSettings(projectDir)).toEqual({ disableDefaultAgents: false });
     });
 
+    it("accepts agentToolExposure on/off and drops anything else", () => {
+      writeProject({ agentToolExposure: "off" });
+      expect(loadSettings(projectDir)).toEqual({ agentToolExposure: "off" });
+      writeProject({ agentToolExposure: true });
+      expect(loadSettings(projectDir).agentToolExposure).toBeUndefined();
+      writeProject({ agentToolExposure: "inline" });
+      expect(loadSettings(projectDir).agentToolExposure).toBeUndefined();
+    });
+
     it("drops non-boolean disableDefaultAgents", () => {
       writeProject({ disableDefaultAgents: "yes" });
       expect(loadSettings(projectDir).disableDefaultAgents).toBeUndefined();

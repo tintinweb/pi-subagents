@@ -168,6 +168,12 @@ export interface RunPrintModeOptions {
   sessionManager?: SessionManager;
   /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
   eventBus?: EventBus;
+  /**
+   * What the host binds to the extensions. Default: none. pi fires
+   * `session_start` on `reload()` only when something is bound, as pi's own
+   * print mode always does; pass one (e.g. `onError`) to reload like it.
+   */
+  bindings?: Parameters<AgentSession["bindExtensions"]>[0];
   /** Called once after the real parent session is created and extensions are bound. */
   onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
   /**
@@ -430,7 +436,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
 
   // Binding fires session_start so the extension initializes and publishes its
   // manager on the global Symbol.
-  await session.bindExtensions({});
+  await session.bindExtensions(options.bindings ?? {});
 
   const manager = (globalThis as Record<symbol, unknown>)[MANAGER_KEY] as
     | ManagerHandle

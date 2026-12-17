@@ -152,6 +152,14 @@ export interface SubagentsSettings {
    */
   workflowToolExposure?: WorkflowToolExposureMode;
   /**
+   * How the main model gets the `Agent` tool (#235). "on" (default) offers it;
+   * "off" withholds it, so the model cannot start agents itself. Only the
+   * model loses it: workflows and the agents they start, `@type` mentions,
+   * running agents, scheduled jobs and cross-extension RPC are unaffected.
+   * `/agents tool on|off` overrides it for one session. Applies immediately.
+   */
+  agentToolExposure?: AgentToolExposureMode;
+  /**
    * Whether the Claude Code-style FleetView (the navigable main+subagents list
    * rendered below the editor) is shown. Defaults to `true`. Pure-UI: when off,
    * the list never registers and the global key handler never captures input.
@@ -394,6 +402,9 @@ export interface SubagentsSettings {
 export type ToolDescriptionMode = "full" | "compact" | "custom";
 export type WorkflowToolExposureMode = "skill" | "inline" | "deferred";
 
+/** How the main model gets the `Agent` tool; see `SubagentsSettings.agentToolExposure`. */
+export type AgentToolExposureMode = "on" | "off";
+
 /** Setter hooks used by applySettings to wire persisted values into in-memory state. */
 export interface SettingsAppliers {
   setMaxConcurrent: (n: number) => void;
@@ -410,6 +421,7 @@ export interface SettingsAppliers {
   setDisableDefaultAgents: (b: boolean) => void;
   setToolDescriptionMode: (mode: ToolDescriptionMode) => void;
   setWorkflowToolExposure: (mode: WorkflowToolExposureMode) => void;
+  setAgentToolExposure: (mode: AgentToolExposureMode) => void;
   setFleetView: (b: boolean) => void;
   setAgentMentions: (mode: AgentMentionMode) => void;
   setRememberAgents: (b: boolean) => void;
@@ -435,6 +447,7 @@ export type SettingsEmit = (event: string, payload: unknown) => void;
 const VALID_JOIN_MODES: ReadonlySet<string> = new Set<JoinMode>(["async", "group", "smart"]);
 const VALID_TOOL_DESCRIPTION_MODES: ReadonlySet<string> = new Set<ToolDescriptionMode>(["full", "compact", "custom"]);
 const VALID_WORKFLOW_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set<WorkflowToolExposureMode>(["skill", "inline", "deferred"]);
+const VALID_AGENT_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set<AgentToolExposureMode>(["on", "off"]);
 const VALID_WIDGET_MODES: ReadonlySet<string> = new Set<WidgetMode>(["all", "background", "off"]);
 const VALID_VIEWER_MARKDOWN_MODES: ReadonlySet<string> = new Set<ViewerMarkdownMode>(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);
@@ -499,6 +512,7 @@ export const SETTING_DEFAULTS: { readonly [K in keyof Required<SubagentsSettings
   disableDefaultAgents: false,
   toolDescriptionMode: "full",
   workflowToolExposure: "inline",
+  agentToolExposure: "on",
   fleetView: true,
   agentMentions: "model",
   rememberAgents: true,
@@ -569,6 +583,9 @@ function sanitize(raw: unknown): SubagentsSettings {
   }
   if (typeof r.workflowToolExposure === "string" && VALID_WORKFLOW_TOOL_EXPOSURE_MODES.has(r.workflowToolExposure)) {
     out.workflowToolExposure = r.workflowToolExposure as WorkflowToolExposureMode;
+  }
+  if (typeof r.agentToolExposure === "string" && VALID_AGENT_TOOL_EXPOSURE_MODES.has(r.agentToolExposure)) {
+    out.agentToolExposure = r.agentToolExposure as AgentToolExposureMode;
   }
   if (typeof r.fleetView === "boolean") {
     out.fleetView = r.fleetView;
@@ -759,6 +776,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.disableDefaultAgents === "boolean") appliers.setDisableDefaultAgents(s.disableDefaultAgents);
   if (s.toolDescriptionMode) appliers.setToolDescriptionMode(s.toolDescriptionMode);
   if (s.workflowToolExposure) appliers.setWorkflowToolExposure(s.workflowToolExposure);
+  if (s.agentToolExposure) appliers.setAgentToolExposure(s.agentToolExposure);
   if (typeof s.fleetView === "boolean") appliers.setFleetView(s.fleetView);
   if (s.agentMentions) appliers.setAgentMentions(s.agentMentions);
   if (typeof s.rememberAgents === "boolean") appliers.setRememberAgents(s.rememberAgents);
