@@ -623,6 +623,7 @@ Send a steering message to a running agent. The message interrupts after the cur
 | Command | Description |
 |---------|-------------|
 | `/agents` | Interactive agent management menu — agent types, running agents, scheduled jobs, workflow runs, settings |
+| `/agents tool off` / `/agents tool on` | Take the `Agent` tool away from the model, or give it back, for this session only (see [Agent tool exposure](#persistent-settings)) |
 
 `/agents → Workflows` (shown only when [workflows](#persistent-settings) are on) opens a framed two-pane inspector over a run, with two levels of depth:
 
@@ -783,7 +784,7 @@ When on, each subagent spawn's effective model is validated against pi's own `en
 
 ## Persistent Settings
 
-Runtime tuning values set via `/agents` → Settings (max background concurrency, max foreground concurrency, max nested concurrency, nested depth, default max turns, grace turns, headless wait, fallback agent, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, package agents on/off, package workflows on/off, agent mentions on/off, remember agents on/off, subagent session layout per-parent/flat, output transcript on/off, tool description full/compact/custom, workflow tool exposure skill/inline/deferred, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
+Runtime tuning values set via `/agents` → Settings (max background concurrency, max foreground concurrency, max nested concurrency, nested depth, default max turns, grace turns, headless wait, fallback agent, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, package agents on/off, package workflows on/off, agent mentions on/off, remember agents on/off, subagent session layout per-parent/flat, output transcript on/off, tool description full/compact/custom, Agent tool exposure on/off, workflow tool exposure skill/inline/deferred, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
 
 - **Global:** `~/.pi/agent/subagents.json` — your machine-wide defaults.
 - **Project:** `<cwd>/.pi/subagents.json` — per-project overrides.
@@ -809,6 +810,8 @@ A row whose value comes from a settings file is tagged with that file (`project`
 **Package agents / package workflows** (`packageAgents` and `packageWorkflows`, both default `true`): whether agents and workflow scripts declared by installed pi packages are loaded, and from which packages. `true` admits every declaring package, `false` none, and a list admits only the packages it names — matched case-insensitively against the unscoped short name (`@acme/tools` → `tools`), the full package name, or the settings source string. The two are separate so package agents can be accepted while package workflow scripts are refused; an agent is markdown handed to a model, a workflow is `.js` this extension executes. Toggle both from `/agents → Settings`; an allowlist is hand-written in `subagents.json`, and toggling the row replaces it (the toast names what it replaced). See [Shipping agents in a pi package](#shipping-agents-in-a-pi-package).
 
 **Disable defaults** (`disableDefaultAgents`, default `false`): when on, the three built-in agents (general-purpose, Explore, Plan) are not registered — only your project/global custom agents are advertised and spawnable. User-defined agents are unaffected, including ones that override a default by name. The Agent tool's type list updates on the next pi session (the tool schema is registered at startup).
+
+**Agent tool exposure** (`agentToolExposure`, default `"on"`): `"off"` withholds the `Agent` tool from the main model, so it cannot start agents itself. Only the model loses it: `SubagentWorkflow` and the agents a workflow starts, `@type` mentions, `get_subagent_result` / `steer_subagent` for running agents, scheduled jobs and cross-extension RPC all keep working (so a model can still start agents by writing a workflow; set [`workflowsEnabled`](#persistent-settings) to `false` to close that too). The change applies immediately. `/agents tool off` and `/agents tool on` do the same for one session, which remembers the choice when resumed and ignores the setting until it is changed from `/agents → Settings`. Each change alters the tool list the model sees, so the next request misses the prompt cache once. For per-call control (ask before each spawn), use a permission extension; to leave the tool out of a single run, `pi --exclude-tools Agent`.
 
 **Agent mentions** (`agentMentions`, default `"model"`): whether [`@handle message`](#agent-mentions) at the prompt addresses that subagent instead of the main model — messaging, resuming or starting it — and whether `@` offers agents alongside pi's file completion. `"model"` and `"direct"` differ only in [who starts an agent that isn't running](#starting-a-new-agent): an off-screen clone of this conversation, via a `<system-reminder>` and a real `Agent` call, or this extension, immediately and with no model call. Messaging and resuming are direct in both. `"off"` gates all three actions plus the suggestion list, so `@` means only "attach a file" again and every `@…` prompt reaches the main model verbatim. Toggle via `/agents → Settings → Agent mentions`; applied live. The booleans this setting used to take are still read — `true` as `"model"`, `false` as `"off"`.
 
@@ -1291,6 +1294,7 @@ src/
   group-join.ts       # `group` join mode: one notification per turn's batch, with timeout
   status-note.ts      # Honest status note + salvaged partial output for non-normal outcomes
   agent-record-entry.ts # The `subagents:record` session entry a top-level agent leaves; get_subagent_result's fallback, what resume and `@handle` reopen from, and what the lost-agent notice reads
+  agent-tool-switch.ts # `agentToolExposure` / `/agents tool on|off`: withholds the Agent tool from the model, and the session entry that gives back only what it took
   usage.ts            # Token usage shapes, accumulators, session-stats readers
   subagent-info.ts    # `SubagentInfo`: the agent fields every lifecycle event carries
   workflow-info.ts    # `WorkflowInfo`/`WorkflowDetail`: the run fields workflow events and workflow_get/list carry
