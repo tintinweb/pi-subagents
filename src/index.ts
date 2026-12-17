@@ -2276,11 +2276,15 @@ Terse command-style prompts produce shallow, generic work.
       // the reopened session, which restores the ones the agent ran with. The
       // agent file and the parent would both override them (#462).
       let model = reopenOptions ? undefined : ctx.model;
+      // An agent file's pin that cannot run: the agent falls back to the parent's
+      // model, and the card says so ("opus 4.6 (asked glm-5.3)") instead of
+      // showing the parent's model as though it had been chosen (#480).
+      let unresolvedPin: string | undefined;
       if (resolvedConfig.modelInput && !reopenOptions) {
         const resolved = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
         if (typeof resolved === "string") {
           if (resolvedConfig.modelFromParams) return textResult(resolved);
-          // config-specified: silent fallback to parent
+          unresolvedPin = resolvedConfig.modelInput;
         } else {
           model = resolved;
         }
@@ -2350,7 +2354,7 @@ Terse command-style prompts produce shallow, generic work.
         // Only set where the agent file outranked the caller, so the surfaces can
         // disclose a parameter that was accepted but could not take effect (#182).
         requestedThinking: resolvedConfig.overridden?.thinking,
-        requestedModel: askedModel,
+        requestedModel: askedModel ?? unresolvedPin,
         // Explicit value only — the default fallback would just add noise.
         // Normalize so `0` (unlimited) doesn't surface as a misleading "max turns: 0".
         maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),

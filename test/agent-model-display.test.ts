@@ -284,8 +284,9 @@ describe("Agent tool result — effective model", () => {
     );
 
     // An unresolvable pin inherits the parent, which is what the README says it
-    // does; the flash model must not appear as though it had been chosen.
-    expect(result.details.modelName).toBe("opus 4.6");
+    // does. The flash model must not appear as though it had been chosen, and
+    // the parent's model must not either: the card names the pin that failed.
+    expect(result.details.modelName).toBe("opus 4.6 (asked opencode-go/glm-5.3)");
   });
 
   it("stays quiet when the caller's spelling names the model that won", async () => {

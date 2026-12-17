@@ -134,11 +134,11 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(reported[0]?.requestedThinking).toBe("max");
   });
 
-  // Why the workflow path never discloses a model override at all: unlike the
-  // Agent tool (`agentConfig?.model ?? params.model`), this path resolves
+  // Why the workflow path never discloses an override: unlike the Agent tool
+  // (`agentConfig?.model ?? params.model`), this path resolves
   // `request.model ?? config?.model`, so the script outranks the agent file and
-  // therefore always got the model it asked for. Seeding a `requestedModel` here
-  // would describe a precedence that does not exist.
+  // therefore always got the model it asked for. The one model it discloses is
+  // a definition's pin that could not run (next test).
   it("lets the script's model outrank the agent file's, so there is nothing to disclose", async () => {
     const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
     const opus = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
@@ -169,6 +169,33 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(vi.mocked(runAgent).mock.calls[0]?.[3]).toMatchObject({ model: haiku });
     // ...so nothing was overridden, and nothing is disclosed.
     expect(reported[0]?.requestedModel).toBeUndefined();
+  });
+
+  it("names an agent file's pin that could not run beside the parent's model (#480)", async () => {
+    // The pin is registered but no provider with auth serves it, so the child
+    // falls back to the parent's model; the row must not show that model as
+    // though it had been chosen.
+    const pinned = { provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" };
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "opencode-go/glm-5.3" } as any]]));
+    childSessionReports({ model: parent });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [pinned, parent].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [pinned, parent]),
+          getAvailable: vi.fn(() => [parent]),
+        },
+      }),
+      manager,
+    });
+    const reported: { modelId?: string; requestedModel?: string }[] = [];
+
+    await host.spawnAgent(spawnRequest({ agentType: "pinned", onResolved: configCollector(reported) }));
+
+    expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "opencode-go/glm-5.3" });
   });
 
   it("says nothing about a level that was honoured", async () => {
