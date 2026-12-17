@@ -188,6 +188,7 @@ describe("createWorkflowHost — spawn mapping", () => {
       ctx: ctx({
         modelRegistry: {
           find: vi.fn(() => model),
+          getAll: vi.fn(() => [model]),
           getAvailable: vi.fn(() => [model]),
         },
       }),
@@ -1236,6 +1237,7 @@ describe("SubagentWorkflow — agent files edited mid-session (#483)", () => {
         cwd: hermetic.dir,
         modelRegistry: {
           find: vi.fn((provider: string, id: string) => models.find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => models),
           getAvailable: vi.fn(() => models),
         },
       }),

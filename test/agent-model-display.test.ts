@@ -51,6 +51,7 @@ function ctx() {
     modelRegistry: {
       find: vi.fn((provider: string, id: string) =>
         MODELS.find(m => m.provider === provider && m.id === id)),
+      getAll: vi.fn(() => MODELS),
       getAvailable: vi.fn(() => MODELS),
     },
     sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
