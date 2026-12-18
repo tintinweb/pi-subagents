@@ -32,6 +32,7 @@ import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
+import { loadRequiredExtensionPaths } from "./settings.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import type { ContextFile, SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
@@ -260,8 +261,9 @@ function matchesToolPattern(name: string, patterns: readonly string[]): boolean 
  * outlive the `runAgent` call so resumed/steered turns stay scoped. pi's `dispose()`
  * clears `_eventListeners`, so they die with the session rather than leaking.
  *
- * Only meaningful when extensions are loaded — under `noExtensions`/`isolated` the
- * static `allowedToolNames` allowlist already gates the registry itself.
+ * Only meaningful when optional extensions are loaded — under `noExtensions`/`isolated`
+ * the static `allowedToolNames` allowlist gates the registry while required handlers
+ * still bind.
  */
 export function installExtensionToolScope(
   session: AgentSession,
@@ -271,6 +273,8 @@ export function installExtensionToolScope(
     disallowedSet: Set<string> | undefined;
     extNames: Set<string>;
     narrowing: Map<string, Set<string>>;
+    /** Extensions loaded for handlers only; their tools never enter child scope. */
+    handlerOnlyPaths: ReadonlySet<string>;
     /** Bare `mcp__` entries from `tools:`; undefined leaves MCP tools to the rules above. */
     mcpToolPatterns: string[] | undefined;
     /**
@@ -286,7 +290,7 @@ export function installExtensionToolScope(
     nestedCallGate: NestedCallGate;
   },
 ): void {
-  const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, readmitToolNames, nestedCallGate } =
+  const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, readmitToolNames, nestedCallGate, handlerOnlyPaths } =
     ctx;
 
   // The names allowed right now. Mirrors the `ext:` opt-in flip: when any `ext:`
@@ -297,6 +301,7 @@ export function installExtensionToolScope(
     const keep = new Set(toolNames.filter((t) => !disallowedSet?.has(t)));
     const optInActive = extNames.size > 0;
     for (const extension of loader.getExtensions().extensions) {
+      if (handlerOnlyPaths.has(resolve(extension.path))) continue;
       const canons = extensionCanonicalNames(extension.path);
       if (optInActive && !canons.some((c) => extNames.has(c))) continue;
       // First alias that carries a narrowing set — a user won't narrow one
@@ -316,6 +321,7 @@ export function installExtensionToolScope(
         if (isMcpToolName(name) && !matchesToolPattern(name, mcpToolPatterns)) keep.delete(name);
       }
       for (const extension of loader.getExtensions().extensions) {
+        if (handlerOnlyPaths.has(resolve(extension.path))) continue;
         for (const name of extension.tools.keys()) {
           if (disallowedSet?.has(name)) continue;
           if (MCP_BRIDGE_TOOL_NAMES.has(name) || matchesToolPattern(name, mcpToolPatterns)) keep.add(name);
@@ -1035,42 +1041,45 @@ export async function runAgent(
 
   // Extension loading:
   // - true  → all default-discovered extensions
-  // - false → none (noExtensions)
+  // - false → no optional extensions (noExtensions); required policy handlers still load
   // - string[] → loader-level allowlist. Bare names keep the matching
   //   default-discovered extension; path entries load that extension fresh;
-  //   "*" keeps all default-discovered extensions. Excluded extensions never
+  //   "*" keeps all default-discovered extensions. Excluded optional extensions never
   //   bind handlers or register tools (their factory still runs once).
   //
   // `ext:` selectors from the `tools:` CSV narrow which extension tools surface to
   // the LLM. They do NOT control loading — `extensions:` is the sole authority for
-  // which extensions load. `ext:foo` against an extension that `extensions:` excluded
-  // is an orphan and warns after reload. `isolated` means no extension tools at all.
+  // which optional extensions load. `ext:foo` against an extension `extensions:` excluded
+  // is an orphan and warns after reload. `isolated` means no optional extension tools.
   const { extNames, narrowing } = parseExtSelectors(
     isolated ? [] : (agentConfig?.extSelectors ?? []),
   );
   const noExtensions = extensions === false;
+  const requiredExtensionPaths = new Set(loadRequiredExtensionPaths(agentDir));
 
   const extensionsSpec = Array.isArray(extensions)
     ? parseExtensionsSpec(extensions, configCwd)
     : undefined;
   const keepNames = extensionsSpec?.names ?? new Set<string>();
-  // `exclude_extensions:` is a denylist applied AFTER the include set — exclude wins.
+  // `exclude_extensions:` is a denylist applied AFTER the optional include set — exclude wins.
   // Plain canonical names only (case-insensitive). Note: excluded extensions'
   // factories still run once during reload() (see comment above) — exclusion
   // suppresses handler binding and tool registration; it is not a sandbox.
   const excludeNames = new Set((excludeExtensions ?? []).map((n) => n.toLowerCase()));
   const hasExcludes = excludeNames.size > 0;
-  // The override filters loaded extensions down to `keepNames` minus `excludeNames`.
-  // It's only needed when we're neither loading everything without excludes
-  // (`extensions: true` or a `"*"` wildcard) nor nothing (`noExtensions`).
+  // The override filters loaded extensions down to `keepNames` minus `excludeNames`,
+  // plus the globally required policy handlers. Required paths bypass optional
+  // allowlists/exclusions and are the only extensions loaded under noExtensions.
   const loadAll = extensions === true || extensionsSpec?.wildcard === true;
-  const additionalExtensionPaths = extensionsSpec?.paths.length ? extensionsSpec.paths : undefined;
+  const additionalExtensionPaths = [
+    ...new Set([...(extensionsSpec?.paths ?? []), ...requiredExtensionPaths].map((entry) => resolve(entry))),
+  ];
   // Pre-filter discovered set, captured by the override — the exclude-typo warning
   // must compare against this, not the surviving set (absence from survivors is
   // an exclude *succeeding*).
   let discoveredNames: Set<string> | undefined;
   const extensionsOverride: ((base: LoadExtensionsResult) => LoadExtensionsResult) | undefined =
-    noExtensions || (loadAll && !hasExcludes)
+    requiredExtensionPaths.size === 0 && (noExtensions || (loadAll && !hasExcludes))
       ? undefined
       : (base) => {
           discoveredNames = new Set(base.extensions.flatMap((e) => extensionCanonicalNames(e.path)));
@@ -1078,8 +1087,10 @@ export async function runAgent(
             ...base,
             extensions: base.extensions.filter((e) => {
               if (e.path === `<inline:${SCOPE_GATE_NAME}>`) return true; // ours, not the agent's
+              if (requiredExtensionPaths.has(resolve(e.path))) return true;
+              if (noExtensions) return false;
               const canons = extensionCanonicalNames(e.path);
-              if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins
+              if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins for optional extensions
               return loadAll || canons.some((n) => keepNames.has(n));
             }),
           };
@@ -1128,7 +1139,7 @@ export async function runAgent(
     cwd: configCwd,
     agentDir,
     noExtensions,
-    additionalExtensionPaths,
+    additionalExtensionPaths: additionalExtensionPaths.length ? additionalExtensionPaths : undefined,
     extensionsOverride,
     noSkills,
     noPromptTemplates: true,
@@ -1141,6 +1152,11 @@ export async function runAgent(
     appendSystemPromptOverride: () => [],
   });
   await runInChildSessionContext(() => loader.reload());
+  const loadedExtensionPaths = new Set(loader.getExtensions().extensions.map((e) => resolve(e.path)));
+  const missingRequiredExtension = [...requiredExtensionPaths].find((entry) => !loadedExtensionPaths.has(entry));
+  if (missingRequiredExtension) {
+    throw new Error(`Required subagent extension failed to load: ${missingRequiredExtension}`);
+  }
 
   // Plain entries in `tools:` are expected to be built-in names (extension tools
   // go through `ext:`), so an unknown name there is unambiguously a typo. Previously
@@ -1316,8 +1332,8 @@ export async function runAgent(
   //     predicate installed after bind — the active set is what the LLM sees,
   //     so a registry tool that is never activated is invisible and uncallable.
   //
-  // `noExtensions`/`isolated` keeps the historical static allowlist: nothing
-  // async can appear there, and a hard registry gate is the correct boundary.
+  // `noExtensions`/`isolated` keeps the static tool allowlist. Required policy
+  // handlers may still bind, but their tools never enter the child's tool scope.
   const builtinToolNameSet = new Set(toolNames);
 
   let sessionTools: string[] | undefined;
@@ -1439,14 +1455,19 @@ export async function runAgent(
   // Synchronously, on this call stack: a permission extension registers the child here,
   // and must have done so before its own instance loads inside bindExtensions (#332).
   options.onBeforeBind?.(session);
+  let requiredBindingError: Error | undefined;
   await session.bindExtensions({
     onError: (err) => {
       options.onToolActivity?.({
         type: "end",
         toolName: `extension-error:${err.extensionPath}`,
       });
+      if (requiredExtensionPaths.has(resolve(err.extensionPath))) {
+        requiredBindingError = new Error(`Required subagent extension failed to bind: ${err.extensionPath}`);
+      }
     },
   });
+  if (requiredBindingError) throw requiredBindingError;
 
   // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
   // the ACTIVE set still needs managing: pi activates only its four default
@@ -1461,6 +1482,7 @@ export async function runAgent(
       disallowedSet,
       extNames,
       narrowing,
+      handlerOnlyPaths: requiredExtensionPaths,
       mcpToolPatterns: isolated ? undefined : agentConfig?.mcpToolPatterns,
       readmitToolNames,
       nestedCallGate,

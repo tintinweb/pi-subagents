@@ -380,7 +380,7 @@ All fields are optional — sensible defaults for everything.
 | `color` | — | Background color for the agent name badge in the Agent tool header, widget, FleetView, and conversation viewer. Supports Claude Code's `red`, `blue`, `green`, `yellow`, `purple`, `orange`, `pink`, `cyan` (the values its own default theme uses); quoted six-digit hex such as `"#8B5CF6"`; and Agency Agents aliases (`amber`, `teal`, `indigo`, `gold`, `neon-green`, `neon-cyan`, `metallic-blue`, `violet`, `rose`, `lime`, `gray`/`grey`, `fuchsia`, `slate`, `navy`). Badge text is black or white, whichever clears 4.5:1 against the rendered background — Claude Code uses one inverse color for every badge. Invalid values render no badge and preserve each surface's existing theme foreground |
 | `tools` | all 7 | Which tools the agent can call. Built-in names (`read, grep, …`, or Claude Code's `Read, Glob, …`), `*` / `all` (all built-ins), `none`, `ext:<extension>` / `ext:<extension>/<tool>` selectors for extension tools, and bare `mcp__<server>__<tool>` entries for MCP tools. See [Tool & extension scoping](#tool--extension-scoping) below |
 | `extensions` | `true` | Which extensions to load for the agent. `true` (all defaults), `false` (none), or an explicit list: `[mcp, "/abs/path.ts", "*"]`. See [Tool & extension scoping](#tool--extension-scoping) below |
-| `exclude_extensions` | — | Extension denylist applied after `extensions:` — exclude wins. Plain names only (case-insensitive), no paths or `*`. Useful with `extensions: true` to drop one extension (e.g. `pi-notify`) |
+| `exclude_extensions` | — | Extension denylist applied after `extensions:` — exclude wins for optional extensions. Plain names only (case-insensitive), no paths or `*`. Useful with `extensions: true` to drop one extension (e.g. `pi-notify`). Globally required policy handlers cannot be excluded |
 | `skills` | `true` | `true` inherits the parent's skills; `false` inherits none. A comma-separated list preloads **only** those skills into the system prompt and does not inherit the rest (see [Skill Preloading](#skill-preloading) for discovery locations) |
 | `memory` | — | Persistent agent memory scope: `project`, `local`, or `user`. Auto-detects read-only agents |
 | `disallowed_tools` | — | Comma-separated tools to deny even if extensions provide them. Claude Code's `disallowedTools` key and tool names (`Write`, `Glob`) work too |
@@ -397,7 +397,7 @@ All fields are optional — sensible defaults for everything.
 | `no_context_files` | `false` | Run a `replace`-mode agent without the context files, like pi's `--no-context-files` for this one agent. Without it, the agent gets the global and project `AGENTS.md` / `CLAUDE.md` files your main session loaded — also when the agent works in a worktree or another `cwd`, or is nested. Before the main session's first prompt (a `--subagents-workflow-file` run), they are the files pi finds from the main session's directory. Claude Code's `omitClaudeMd` key works too. `Explore` and `Plan` set it. Starting pi with `--no-context-files` (`-nc`) turns them off for every subagent. No effect on an `append` agent: it already has whatever the parent prompt it inherits contains |
 | `inherit_context` | `false` | Fork parent conversation into agent |
 | `run_in_background` | — | Pin this agent to background (`true`) or foreground (`false`). Omit to follow `backgroundByDefault` |
-| `isolated` | `false` | Hermetic specialist mode: forces `extensions: false` + `skills: false` + drops `ext:` selectors. Only built-in tools. Context files are unaffected (see `no_context_files`). Distinct from `isolation: worktree` (filesystem) |
+| `isolated` | `false` | Specialist mode: disables optional extensions and skills and drops `ext:` selectors. Built-ins plus globally required policy handlers. Required handlers cannot expose their tools. Context files are unaffected (see `no_context_files`). Distinct from `isolation: worktree` (filesystem) |
 | `enabled` | `true` | Set to `false` to disable an agent (useful for hiding a default agent per-project) |
 
 Frontmatter is authoritative. If an agent file sets `model`, `thinking`, `max_turns`, `inherit_context`, `run_in_background`, `isolated`, or `isolation`, those values are locked for that agent. `Agent` tool parameters only fill fields the agent config leaves unspecified. Other spawn paths differ per field:
@@ -466,13 +466,14 @@ exclude_extensions: builtin:mcp   # everything except pi's built-in MCP
 extensions: [mcp]
 tools: "*, ext:mcp/search"
 
-isolated: true                    # hermetic: built-ins only, no extensions/skills/context
+isolated: true                    # built-ins only; optional extensions/skills/context off
 ```
 
 A few rules the examples don't make obvious:
 
 - `extensions:` is the sole loading authority. `ext:foo` in `tools:` narrows what surfaces; it can't load `foo` on its own. Mismatches fire `extension-error:…` warnings.
 - Any `ext:` entry flips extension tools to an explicit allowlist — unnamed extensions still load (handlers fire) but expose no tools. So `tools: "*, ext:mcp/search"` exposes only `search` from `mcp`, nothing from any other extension.
+- Extensions listed in global `requiredExtensions` bind their handlers in every child, even with `extensions: false`, `isolated: true`, or an excluding `exclude_extensions:`. Their registered tools never surface to the child model. A required extension that fails to load or bind aborts child startup; `pi-subagents` does not import or inspect the extension. This lets a machine-level policy extension enforce child tool calls without every agent opting in.
 - Extension names match case-insensitively (`[Mcp]` = `[mcp]`); tool names in `ext:foo/bar` stay case-sensitive.
 - Claude Code agent files work as written. Built-in names match case-insensitively (`Read` = `read`), `Glob` means `find` and `MultiEdit` means `edit`; Claude Code tools pi lacks (`WebFetch`, `Task`) fire a `tools-error:…` warning. `disallowedTools` is read as `disallowed_tools`.
 - Bare `mcp__<server>__<tool>` entries (exact, or `*` patterns like `mcp__radius__*`; a server-level `mcp__radius` means the whole server, as in Claude Code) narrow MCP tools as pi's `--tools` does: only matching MCP tools stay, from whichever extension serves them, and every other extension tool follows the rules above. The `codemode` and `tool_search` bridges that reach MCP tools stay in scope automatically, even under an `ext:` allowlist. With `extensions: false` or `isolated: true` nothing can serve them, and a `tools-error:…` warning says so.
@@ -798,6 +799,14 @@ Rows are ordered by category: limits, dispatch, features, agent files, display. 
 A row whose value comes from a settings file is tagged with that file (`project` or `global`, in a column after the labels); an untagged row is at its built-in default. With the cursor on a tagged row, Delete (or Backspace) removes that setting from the tagged file, so the row shows what the next start would load: the other file's value if it sets one, otherwise the built-in default. With the cursor in the filter, those keys edit the filter instead. Enter on a number row opens an input under the list, with the accepted range: Enter saves, Esc returns to the list, and a value outside the range is refused. The ranges match what loading accepts, so a value the menu saves survives a restart.
 
 **Precedence:** project overrides global on any field present in both. Missing fields fall back to the hardcoded defaults (max background concurrency `10`, max foreground concurrency `0` = unlimited, max nested concurrency `10`, default max turns unlimited, grace turns `5`, headless wait `0` = no limit, nested depth `2`, join mode `smart`, defaults enabled).
+
+**Required extensions** (`requiredExtensions`, global only): extension entrypoint paths — absolute, `~/`, or relative to the Pi agent directory — loaded as handlers in every child session, including `isolated: true` and `extensions: false` agents. Their registered tools are never exposed to the child model. This is for permission, audit, and policy enforcement, not ordinary tool extensions. Project configuration cannot add, remove, or override the list. A malformed global settings file or invalid value blocks child startup; a missing, unloaded, or failed binding entrypoint also aborts startup. The extension is loaded generically: `pi-subagents` names no policy package and provides no policy API, so any Pi extension using tool-call handlers or the `subagents:child:*` lifecycle events can be required.
+
+```json
+{
+  "requiredExtensions": ["/opt/company/pi-policy.ts"]
+}
+```
 
 **Headless wait** (`headlessWaitMinutes`, default `0` = no limit): how long a [headless](#headless-mode-pi--p) parent waits for background work after its turn ends. When the limit passes, pi-subagents writes `Background work still running after <n> min (…); stopping it.` to stderr, stops the agents and workflows, and lets pi exit without another model turn. `10` matches Claude Code's default ceiling (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`). Each wait gets the full limit: a turn in between restarts it. Interactive and RPC sessions never wait, so the setting does nothing there.
 
