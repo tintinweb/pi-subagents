@@ -44,6 +44,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-probe-ext.mjs", import.meta.url)));
 const EXPOSURE_FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-exposure-ext.mjs", import.meta.url)));
 const LAZY_MCP_FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-lazy-mcp-ext.mjs", import.meta.url)));
+const UNWANTED_FIXTURE = resolve(fileURLToPath(new URL("./fixtures/e2e-unwanted-ext.mjs", import.meta.url)));
 /** The fixture registers exactly this tool. */
 const EXT_TOOL = "e2e_probe";
 const BUILTINS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
@@ -56,15 +57,25 @@ function makePi() {
 describe("agent-runner end-to-end (real pi-mono session + real extension)", () => {
   let cwd: string;
   let faux: ReturnType<typeof registerFauxProvider>;
+  let originalAgentDir: string | undefined;
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), "subagents-e2e-"));
+    originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
+    mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
     // Only used as a valid Model object for createAgentSession; we never rely
     // on it actually streaming (we assert on the pre-prompt gated tool set).
     faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux-1", contextWindow: 200_000 }] });
   });
   afterEach(() => {
     faux.unregister();
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    delete process.env.PI_SUBAGENT_REQUIRED_MARKER;
+    delete process.env.PI_SUBAGENT_REQUIRED_BIND_FAILURE;
+    delete process.env.PI_SUBAGENT_REQUIRED_MCP_TOOL;
+    delete process.env.PI_SUBAGENT_UNWANTED_MARKER;
     rmSync(cwd, { recursive: true, force: true });
   });
 
@@ -80,8 +91,9 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
   async function activeToolsFor(
     cfg: Partial<AgentConfig>,
     projectTrusted = true,
-    runOpts: { cwd?: string; configCwd?: string } = {},
+    runOpts: { cwd?: string; configCwd?: string; rethrow?: boolean } = {},
   ): Promise<string[]> {
+    const { rethrow = false, ...spawnOpts } = runOpts;
     registerAgents(
       new Map([
         [
@@ -117,7 +129,7 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     let active: string[] = [];
     try {
       await runAgent(ctx, "e2e", "go", {
-        ...runOpts,
+        ...spawnOpts,
         pi: makePi(),
         model,
         onSessionCreated: (s) => {
@@ -126,7 +138,8 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
           lastSession = s;
         },
       });
-    } catch {
+    } catch (error) {
+      if (rethrow) throw error;
       // A no-op/erroring prompt turn is fine — the gated tool set is fixed at
       // construction, which `onSessionCreated` already captured.
     }
@@ -144,6 +157,68 @@ describe("agent-runner end-to-end (real pi-mono session + real extension)", () =
     const active = await activeToolsFor({ extensions: false });
     expect(active).not.toContain(EXT_TOOL);
     for (const b of BUILTINS) expect(active).toContain(b);
+  });
+
+  it("loads globally required policy handlers into isolated agents without exposing their tools", async () => {
+    const marker = join(cwd, "required-marker");
+    const unwanted = join(cwd, "unwanted-marker");
+    process.env.PI_SUBAGENT_REQUIRED_MARKER = marker;
+    process.env.PI_SUBAGENT_UNWANTED_MARKER = unwanted;
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "settings.json"),
+      JSON.stringify({ extensions: [UNWANTED_FIXTURE] }),
+    );
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "subagents.json"),
+      JSON.stringify({ requiredExtensions: [FIXTURE] }),
+    );
+
+    const active = await activeToolsFor({ extensions: false, isolated: true });
+    expect(existsSync(marker)).toBe(true);
+    expect(existsSync(unwanted)).toBe(false);
+    expect(active).not.toContain(EXT_TOOL);
+    for (const b of BUILTINS) expect(active).toContain(b);
+  });
+
+  it("keeps required policy handlers loaded when an agent restricts optional extensions", async () => {
+    const marker = join(cwd, "required-marker");
+    process.env.PI_SUBAGENT_REQUIRED_MARKER = marker;
+    process.env.PI_SUBAGENT_REQUIRED_MCP_TOOL = "1";
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "subagents.json"),
+      JSON.stringify({ requiredExtensions: [FIXTURE] }),
+    );
+
+    const active = await activeToolsFor({
+      extensions: [EXPOSURE_FIXTURE],
+      excludeExtensions: [extensionCanonicalName(FIXTURE)],
+      extSelectors: [`ext:${extensionCanonicalName(FIXTURE)}/${EXT_TOOL}`],
+      mcpToolPatterns: ["mcp__required__*"],
+    });
+    expect(existsSync(marker)).toBe(true);
+    expect(active).not.toContain(EXT_TOOL);
+    expect(active).not.toContain("mcp__required__probe");
+  });
+
+  it("fails closed when a required extension cannot load", async () => {
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "subagents.json"),
+      JSON.stringify({ requiredExtensions: [join(cwd, "missing-policy.mjs")] }),
+    );
+    await expect(activeToolsFor({ extensions: false, isolated: true }, true, { rethrow: true })).rejects.toThrow(
+      "Required subagent extension failed to load",
+    );
+  });
+
+  it("fails closed when a required extension cannot bind", async () => {
+    process.env.PI_SUBAGENT_REQUIRED_BIND_FAILURE = "1";
+    writeFileSync(
+      join(process.env.PI_CODING_AGENT_DIR!, "subagents.json"),
+      JSON.stringify({ requiredExtensions: [FIXTURE] }),
+    );
+    await expect(activeToolsFor({ extensions: false, isolated: true }, true, { rethrow: true })).rejects.toThrow(
+      "Required subagent extension failed to bind",
+    );
   });
 
   it("disallowedTools removes a real extension tool from the live session", async () => {

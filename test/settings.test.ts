@@ -6,6 +6,7 @@ import {
   applyAndEmitLoaded,
   applySettings,
   changedSettings,
+  loadRequiredExtensionPaths,
   loadSettings,
   persistToastFor,
   type SettingsAppliers,
@@ -63,6 +64,52 @@ describe("settings persistence", () => {
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
     writeFileSync(projectFile(), "also not json");
     expect(loadSettings(projectDir)).toEqual({});
+  });
+
+  it("reads required extensions only from the global file and keeps them out of ordinary settings", () => {
+    writeGlobal({ requiredExtensions: [join(globalDir, "policy.ts")], maxConcurrent: 7 });
+    writeProject({ requiredExtensions: ["/project/policy.ts"], graceTurns: 9 });
+
+    expect(loadRequiredExtensionPaths()).toEqual([join(globalDir, "policy.ts")]);
+    expect(loadSettings(projectDir)).toEqual({ maxConcurrent: 7, graceTurns: 9 });
+    expect(settingSources(projectDir)).toEqual({ maxConcurrent: "global", graceTurns: "project" });
+  });
+
+  it("resolves required extension paths and removes duplicates", () => {
+    const previousHome = process.env.HOME;
+    const home = mkdtempSync(join(tmpdir(), "pi-settings-home-"));
+    process.env.HOME = home;
+    try {
+      writeGlobal({ requiredExtensions: ["policy.ts", "./policy.ts", "/opt/policy.ts", "~/policy.ts"] });
+      expect(loadRequiredExtensionPaths()).toEqual([
+        join(globalDir, "policy.ts"),
+        "/opt/policy.ts",
+        join(home, "policy.ts"),
+      ]);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for malformed or invalid global required extensions", () => {
+    writeFileSync(globalFile(), "not json {{");
+    expect(() => loadRequiredExtensionPaths()).toThrow("Cannot load required subagent extensions");
+
+    for (const invalid of ["policy.ts", [""], [3]]) {
+      writeGlobal({ requiredExtensions: invalid });
+      expect(() => loadRequiredExtensionPaths()).toThrow("requiredExtensions must contain non-empty strings");
+    }
+  });
+
+  it("preserves requiredExtensions when saving another global setting", () => {
+    writeGlobal({ requiredExtensions: ["/opt/policy.ts"] });
+    saveSettings({ graceTurns: 4 }, projectDir);
+    expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({
+      requiredExtensions: ["/opt/policy.ts"],
+      graceTurns: 4,
+    });
   });
 
   it("loads from global when no project file", () => {

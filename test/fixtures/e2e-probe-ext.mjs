@@ -10,6 +10,27 @@ import { writeFileSync } from "node:fs";
 import { Type } from "@sinclair/typebox";
 
 export default function (pi) {
+  if (process.env.PI_SUBAGENT_REQUIRED_MARKER || process.env.PI_SUBAGENT_REQUIRED_BIND_FAILURE) {
+    pi.on("session_start", async () => {
+      if (process.env.PI_SUBAGENT_REQUIRED_BIND_FAILURE) {
+        throw new Error("required fixture bind failure");
+      }
+      if (process.env.PI_SUBAGENT_REQUIRED_MARKER) {
+        writeFileSync(process.env.PI_SUBAGENT_REQUIRED_MARKER, "bound");
+      }
+    });
+  }
+  if (process.env.PI_SUBAGENT_REQUIRED_MCP_TOOL) {
+    pi.registerTool({
+      name: "mcp__required__probe",
+      label: "Required MCP Probe",
+      description: "Used only to verify handler-only extension tools stay hidden.",
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: "text", text: "probed" }] };
+      },
+    });
+  }
   pi.registerTool({
     name: "e2e_probe",
     label: "E2E Probe",

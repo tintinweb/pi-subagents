@@ -10,7 +10,8 @@
 // changes and freeze built-in defaults into it.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
 import type { AgentMentionMode, CacheRetentionSetting, JoinMode, SessionLayout, ViewerMarkdownMode, WidgetMode } from "./types.js";
@@ -647,8 +648,8 @@ function sanitize(raw: unknown): SubagentsSettings {
   return out;
 }
 
-function globalPath(): string {
-  return join(getAgentDir(), "subagents.json");
+function globalPath(agentDir: string = getAgentDir()): string {
+  return join(agentDir, "subagents.json");
 }
 
 function projectPath(cwd: string): string {
@@ -669,6 +670,39 @@ function readSettingsFile(path: string): SubagentsSettings {
     console.warn(`[pi-subagents] Ignoring malformed settings at ${path}: ${reason}`);
     return {};
   }
+}
+
+/**
+ * Resolve machine-level policy extensions that must load into every child
+ * session. This setting is read only from the global file so project config
+ * cannot weaken it. Missing key/file means none; an unreadable/malformed file
+ * or invalid value fails closed, because the required set is unknown.
+ */
+export function loadRequiredExtensionPaths(agentDir: string = getAgentDir()): string[] {
+  const path = globalPath(agentDir);
+  if (!existsSync(path)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Cannot load required subagent extensions from ${path}: ${reason}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Cannot load required subagent extensions: ${path} must contain an object`);
+  }
+  const raw = (parsed as Record<string, unknown>).requiredExtensions;
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.some((entry) => typeof entry !== "string" || !entry.trim())) {
+    throw new Error(`Cannot load required subagent extensions: ${path}.requiredExtensions must contain non-empty strings`);
+  }
+  const paths = (raw as string[]).map((entry) => {
+    const value = entry.trim();
+    if (value === "~") return resolve(homedir());
+    if (value.startsWith("~/")) return resolve(homedir(), value.slice(2));
+    return isAbsolute(value) ? resolve(value) : resolve(agentDir, value);
+  });
+  return [...new Set(paths)];
 }
 
 /** Which settings file a save wrote: `~/.pi/agent/subagents.json` or `<cwd>/.pi/subagents.json`. */
