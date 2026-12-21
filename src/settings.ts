@@ -96,7 +96,8 @@ export interface SubagentsSettings {
    * scopeModels guards against runtime LLM choices, not user-level config.
    * Out-of-scope handling reflects this:
    *   - Caller-supplied via `Agent({ model: "..." })` (only when frontmatter
-   *     has no `model:`, since frontmatter is authoritative): hard error
+   *     has no `model:`, or it cannot resolve and `fallbackModel` is `caller`,
+   *     since frontmatter is authoritative): hard error
    *     returned to the orchestrator, listing the allowed models. The LLM
    *     made an explicit out-of-scope choice and gets explicit feedback.
    *   - Frontmatter-pinned: warning toast + the pinned model runs. The
@@ -301,6 +302,17 @@ export interface SubagentsSettings {
    */
   fallbackSubagent?: string;
   /**
+   * What runs when the model asked for cannot (#480, #389). Omitted keeps the
+   * released behavior: an agent file's `model:` that cannot run falls back to
+   * the parent's model, and a caller's `model` that cannot run is an error.
+   * `"parent"` runs the parent's model in both cases; `"caller"` treats an agent
+   * file's failed `model:` as absent, so the caller's `model` or the parent's
+   * runs; `"none"` makes both an error; any other value is a model to run
+   * instead, and a spawn fails if that cannot run either. Every fallback is
+   * disclosed. `false` is accepted as `"none"`, as for `fallbackSubagent`.
+   */
+  fallbackModel?: string;
+  /**
    * Whether this extension's tool results carry a `usage` field, so subagent
    * spend reaches the parent session's own accounting. Defaults to `false`.
    *
@@ -433,6 +445,7 @@ export interface SettingsAppliers {
   setWorkflowsEnabled: (b: boolean) => void;
   setMaxSubagentDepth: (n: number) => void;
   setFallbackSubagent: (v: string | undefined) => void;
+  setFallbackModel: (v: string | undefined) => void;
   setReportUsage: (b: boolean) => void;
   setShowCost: (b: boolean) => void;
   setShowModel: (b: boolean) => void;
@@ -524,6 +537,7 @@ export const SETTING_DEFAULTS: { readonly [K in keyof Required<SubagentsSettings
   workflowsEnabled: undefined,
   maxSubagentDepth: 2,
   fallbackSubagent: undefined,
+  fallbackModel: undefined,
   reportUsage: false,
   showCost: false,
   showModel: false,
@@ -644,6 +658,8 @@ function sanitize(raw: unknown): SubagentsSettings {
   } else if (typeof r.fallbackSubagent === "string" && r.fallbackSubagent.trim()) {
     out.fallbackSubagent = r.fallbackSubagent.trim();
   }
+  if (r.fallbackModel === false) out.fallbackModel = "none";
+  else if (typeof r.fallbackModel === "string" && r.fallbackModel.trim()) out.fallbackModel = r.fallbackModel.trim();
   return out;
 }
 
@@ -768,6 +784,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.headlessWaitMinutes === "number") appliers.setHeadlessWaitMinutes(s.headlessWaitMinutes);
   if (typeof s.maxSubagentDepth === "number") appliers.setMaxSubagentDepth(s.maxSubagentDepth);
   if (typeof s.fallbackSubagent === "string") appliers.setFallbackSubagent(s.fallbackSubagent);
+  if (typeof s.fallbackModel === "string") appliers.setFallbackModel(s.fallbackModel);
   if (s.defaultJoinMode) appliers.setDefaultJoinMode(s.defaultJoinMode);
   if (typeof s.backgroundByDefault === "boolean") appliers.setBackgroundByDefault(s.backgroundByDefault);
   if (typeof s.schedulingEnabled === "boolean") appliers.setSchedulingEnabled(s.schedulingEnabled);

@@ -164,6 +164,12 @@ You are a security auditor.`);
     expect(result.get("cache-bogus")!.cacheRetention).toBeUndefined();
   });
 
+  it("reads model: inherit as no pin, as Claude Code agent files write it", () => {
+    writeAgent("model-inherit", "---\nmodel: Inherit\n---\n\nPrompt.");
+
+    expect(loadCustomAgents(tmpDir).get("model-inherit")!.model).toBeUndefined();
+  });
+
   it("uses sensible defaults when frontmatter is empty", () => {
     writeAgent("minimal", `---
 ---

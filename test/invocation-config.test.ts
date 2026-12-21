@@ -41,8 +41,7 @@ describe("resolveAgentInvocationConfig", () => {
       },
     );
 
-    expect(resolved.modelInput).toBe("provider/config-model");
-    expect(resolved.modelFromParams).toBe(false);
+    expect(resolved.overridden?.model).toBe("provider/param-model");
     expect(resolved.thinking).toBe("high");
     expect(resolved.maxTurns).toBe(42);
     expect(resolved.inheritContext).toBe(false);
@@ -62,14 +61,18 @@ describe("resolveAgentInvocationConfig", () => {
       isolation: "worktree",
     });
 
-    expect(resolved.modelInput).toBe("provider/param-model");
-    expect(resolved.modelFromParams).toBe(true);
+    expect(resolved.overridden).toBeUndefined();
     expect(resolved.thinking).toBe("minimal");
     expect(resolved.maxTurns).toBe(3);
     expect(resolved.inheritContext).toBe(true);
     expect(resolved.runInBackground).toBe(true);
     expect(resolved.isolated).toBe(true);
     expect(resolved.isolation).toBe("worktree");
+  });
+
+  it("reads a caller's model inherit as no model, so it is no override", () => {
+    const pinned = resolveAgentInvocationConfig({ model: "anthropic/claude-haiku-4-5" } as any, { model: "Inherit" });
+    expect(pinned.overridden).toBeUndefined();
   });
 
   it("lets parent fill in booleans when config leaves them undefined", () => {

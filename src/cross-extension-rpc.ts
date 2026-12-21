@@ -15,7 +15,7 @@
  */
 
 import { isTopLevelAgent } from "./agent-manager.js";
-import { type ModelRegistry, resolveModel } from "./model-resolver.js";
+import { type ModelRegistry, modelOrInherit, resolveSpawnModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
 import { type SubagentInfo, toSubagentInfo } from "./subagent-info.js";
 import type { AgentRecord } from "./types.js";
@@ -197,6 +197,11 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
       // agent's auth lookup doesn't crash with "No API key found for
       // undefined".
       let normalizedOptions = options ?? {};
+      // "inherit" or a blank means the parent's model, as in an agent file, so it is no
+      // override: the runner reads `options.model ?? default`.
+      if (typeof normalizedOptions.model === "string" && modelOrInherit(normalizedOptions.model) === undefined) {
+        normalizedOptions = { ...normalizedOptions, model: undefined };
+      }
       // `!= null` on purpose: a JSON-forwarding caller can serialize an unset
       // field as null, and the runner reads `options.model ?? default`, so null
       // means "inherit" — not an override to resolve or scope-check.
@@ -210,16 +215,28 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
           throw new Error(`Model override "${label}" provided but ctx.modelRegistry is unavailable`);
         }
         let model = override;
+        let callerSupplied = true;
+        let modelInput = label;
         if (typeof override === "string") {
-          const resolved = resolveModel(override, modelRegistry);
-          if (typeof resolved === "string") {
-            // resolveModel returns a human-readable error string when the
-            // input doesn't match any available model. Surface it instead of
-            // silently falling back so the caller sees the auth/typo issue.
-            throw new Error(resolved);
-          }
-          model = resolved;
-          normalizedOptions = { ...normalizedOptions, model: resolved };
+          // A model that cannot run is an error the caller sees, unless the
+          // fallbackModel setting names something to run instead; then the
+          // agent records the model asked for, as the Agent tool's do (#480).
+          // No parent is passed: under `parent` the override is dropped, and
+          // the runner picks what runs with none, the agent file's model or
+          // the parent's.
+          const resolved = resolveSpawnModel(undefined, override, undefined, modelRegistry);
+          if (!resolved.ok) throw new Error(resolved.error);
+          model = resolved.model as typeof model;
+          callerSupplied = resolved.callerChose;
+          // The fallback model's own spelling, so a warning names what runs.
+          modelInput = resolved.input ?? label;
+          normalizedOptions = {
+            ...normalizedOptions,
+            model: resolved.model,
+            ...(resolved.unresolved !== undefined
+              ? { invocation: { ...normalizedOptions.invocation, requestedModel: resolved.unresolved } }
+              : {}),
+          };
         }
 
         // A model on the RPC payload is an orchestrator-level choice, exactly
@@ -232,11 +249,14 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
           model,
           cwd: cwd ?? process.cwd(),
           modelRegistry,
-          callerSupplied: true,
+          callerSupplied,
           agentLabel: type,
-          modelInput: label,
+          modelInput,
         });
         if (verdict.kind === "error") throw new Error(verdict.message);
+        // A fallbackModel the user configured runs out of scope with a warning,
+        // as an agent file's pin does.
+        if (verdict.kind === "warn") (ctx as { ui?: { notify?(m: string, l: string): void } }).ui?.notify?.(verdict.message, "warning");
       }
 
       const id = manager.spawn(pi, ctx, type, prompt, normalizedOptions);

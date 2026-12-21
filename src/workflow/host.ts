@@ -38,7 +38,7 @@ import type { AgentManager } from "../agent-manager.js";
 import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
-import { resolveModel } from "../model-resolver.js";
+import { modelOrInherit, resolveModel, resolveSpawnModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
 import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
@@ -292,36 +292,40 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       const dispatch = resolveSpawnType(request.agentType);
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 
-      // Same precedence as the Agent tool: the caller's model wins, the agent
-      // definition's is next, and the parent's is the floor. A model the script
-      // named and we cannot resolve is an error; one the definition named falls
-      // back to the parent silently, because the script never asked for it.
-      let model = ctx.model;
+      // Unlike the Agent tool, the script's model outranks the agent
+      // definition's, so the definition's is a pin only when the script named
+      // none. A model that cannot run falls back as `fallbackModel` says (by
+      // default the script's is an error and the definition's falls back to the
+      // parent's), and the card shows it beside the model that ran (#480).
       const config = getAgentConfig(dispatch.type);
-      const modelInput = request.model ?? config?.model;
-      if (modelInput !== undefined) {
-        const resolved = resolveModel(modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          if (request.model !== undefined) return { ok: false, error: resolved };
-        } else {
-          model = resolved;
-        }
-      }
+      const scriptModel = modelOrInherit(request.model);
+      // Below a script's model sits what runs when the script names none: the
+      // definition's, else the parent's. A script's model that cannot run falls
+      // back to that under `fallbackModel: "parent"`, not past the definition.
+      const definitionModel =
+        scriptModel !== undefined && config?.model !== undefined ? resolveModel(config.model, ctx.modelRegistry) : undefined;
+      const spawnModel = resolveSpawnModel(
+        scriptModel === undefined ? config?.model : undefined,
+        scriptModel,
+        definitionModel !== undefined && typeof definitionModel !== "string" ? definitionModel : ctx.model,
+        ctx.modelRegistry,
+      );
+      if (!spawnModel.ok) return { ok: false, error: spawnModel.error };
+      const { model, unresolved } = spawnModel;
 
       // Same scopeModels policy as the Agent tool and the nested delegation
       // tools: a script's `agent({ model })` is a runtime LLM choice, and the
       // script is written by the model, so it must not reach a model the user's
-      // enabledModels list excludes. `callerSupplied` keys off `request.model`
-      // and NOT `modelInput` — the latter has already absorbed the agent file's
-      // own `model:`, which is user-authored config and so earns the
+      // enabledModels list excludes. `callerSupplied` is false for the agent
+      // file's own `model:`, which is user-authored config and so earns the
       // warn-and-proceed branch rather than a refusal.
       const scopeVerdict = checkModelScope({
         model,
         cwd: ctx.cwd,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: request.model !== undefined,
+        callerSupplied: spawnModel.callerChose,
         agentLabel: config?.displayName ?? dispatch.type,
-        modelInput,
+        modelInput: spawnModel.input,
       });
       // This agent's failure, not the run's — the same shape a bad agent type
       // takes above. The script sees `null` and its siblings carry on, which is
@@ -419,13 +423,13 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
             // nothing for it to compare against, so a level pi clamped would be
             // indistinguishable from one that was honoured.
             //
-            // Only the level. #182's other half — a caller parameter an agent
-            // file outranked — cannot arise here: this path resolves
-            // `request.model ?? config?.model`, so the script always wins and
-            // therefore always got what it asked for. Seeding a `requestedModel`
-            // would describe a precedence this path does not have.
+            // #182's other half — a caller parameter an agent file outranked —
+            // cannot arise here: this path resolves `request.model ??
+            // config?.model`, so the script always wins. The only model to
+            // disclose is a definition's pin that could not run.
             invocation: {
               ...(request.effort !== undefined ? { thinking: request.effort as ThinkingLevel } : {}),
+              ...(unresolved !== undefined ? { requestedModel: unresolved } : {}),
             },
             // Fires once the child's session exists, which is where the model
             // and the clamped thinking level first become knowable.

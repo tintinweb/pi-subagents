@@ -387,7 +387,11 @@ export interface AgentInvocation {
    * neither `requested*` field is overwritten once set.
    */
   requestedThinking?: EffectiveThinkingLevel;
-  /** The caller's `model` parameter, as written, when an agent file's pin won. */
+  /**
+   * The model that was asked for and did not run, as written: the caller's
+   * `model` parameter when an agent file's pin won, or a pin or caller's model
+   * that could not resolve, when the agent ran on another as `fallbackModel` says.
+   */
   requestedModel?: string;
   maxTurns?: number;
   isolated?: boolean;

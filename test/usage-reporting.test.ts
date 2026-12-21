@@ -422,7 +422,7 @@ describe("reporting subagent usage back to the parent session", () => {
       expect(usageEvents(pi)).toHaveLength(0);
     });
 
-    it("carries the requested level when the agent did not get it", async () => {
+    it("carries the requested level and model when the agent did not get them", async () => {
       // A workflow asking for `minimal` on a model whose lowest level is `low`
       // runs at `low`; the ledger should be able to say so, not relabel it.
       const { pi, tools } = boot({});
@@ -448,7 +448,8 @@ describe("reporting subagent usage back to the parent session", () => {
             isBackground: false,
             parentAgentId,
             depth: 2,
-            invocation: { thinking: "minimal" },
+            // As an agent file's pin that could not resolve leaves it.
+            invocation: { thinking: "minimal", requestedModel: "opencode-go/glm-5.3" },
           });
           await manager.getRecord(childId).promise;
         }
@@ -458,9 +459,15 @@ describe("reporting subagent usage back to the parent session", () => {
       await spawn(tools, "tc-1");
 
       const events = usageEvents(pi);
-      expect(events.find((e: any) => e.description === "clamped")).toMatchObject({ thinking: "low", requestedThinking: "minimal" });
+      expect(events.find((e: any) => e.description === "clamped")).toMatchObject({
+        thinking: "low",
+        requestedThinking: "minimal",
+        model: "anthropic/claude-haiku-4-5",
+        requestedModel: "opencode-go/glm-5.3",
+      });
       // An agent that got what it asked for carries no request — no key at all.
       expect(events.find((e: any) => e.description === "spend")).not.toHaveProperty("requestedThinking");
+      expect(events.find((e: any) => e.description === "spend")).not.toHaveProperty("requestedModel");
     });
 
     it("emits the last subagents:usage before subagents:disposed", async () => {

@@ -30,6 +30,7 @@ vi.mock("../src/worktree.js", () => ({
 import { AgentManager } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
+import { setFallbackModel } from "../src/model-resolver.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import type { WorkflowSpawnRequest } from "../src/workflow/runtime.js";
 import { ctx } from "./helpers/boot-extension.js";
@@ -96,7 +97,7 @@ describe("the workflow host reports a child's effective configuration", () => {
     // for an unresolvable model, and not what this test is about.
     const host = createWorkflowHost({
       pi,
-      ctx: ctx({ modelRegistry: { find: vi.fn(() => haiku), getAvailable: vi.fn(() => [haiku]) } }),
+      ctx: ctx({ modelRegistry: { find: vi.fn(() => haiku), getAll: vi.fn(() => [haiku]), getAvailable: vi.fn(() => [haiku]) } }),
       manager,
     });
     const reported: unknown[] = [];
@@ -134,11 +135,11 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(reported[0]?.requestedThinking).toBe("max");
   });
 
-  // Why the workflow path never discloses a model override at all: unlike the
-  // Agent tool (`agentConfig?.model ?? params.model`), this path resolves
+  // Why the workflow path never discloses an override: unlike the Agent tool
+  // (`agentConfig?.model ?? params.model`), this path resolves
   // `request.model ?? config?.model`, so the script outranks the agent file and
-  // therefore always got the model it asked for. Seeding a `requestedModel` here
-  // would describe a precedence that does not exist.
+  // therefore always got the model it asked for. The one model it discloses is
+  // a definition's pin that could not run (next test).
   it("lets the script's model outrank the agent file's, so there is nothing to disclose", async () => {
     const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
     const opus = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
@@ -153,6 +154,7 @@ describe("the workflow host reports a child's effective configuration", () => {
           find: vi.fn((provider: string, id: string) =>
             [haiku, opus].find(m => m.provider === provider && m.id === id),
           ),
+          getAll: vi.fn(() => [haiku, opus]),
           getAvailable: vi.fn(() => [haiku, opus]),
         },
       }),
@@ -168,6 +170,112 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(vi.mocked(runAgent).mock.calls[0]?.[3]).toMatchObject({ model: haiku });
     // ...so nothing was overridden, and nothing is disclosed.
     expect(reported[0]?.requestedModel).toBeUndefined();
+  });
+
+  it("names an agent file's pin that could not run beside the parent's model (#480)", async () => {
+    // The pin is registered but no provider with auth serves it, so the child
+    // falls back to the parent's model; the row must not show that model as
+    // though it had been chosen.
+    const pinned = { provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" };
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "opencode-go/glm-5.3" } as any]]));
+    childSessionReports({ model: parent });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [pinned, parent].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [pinned, parent]),
+          getAvailable: vi.fn(() => [parent]),
+        },
+      }),
+      manager,
+    });
+    const reported: { modelId?: string; requestedModel?: string }[] = [];
+
+    await host.spawnAgent(spawnRequest({ agentType: "pinned", onResolved: configCollector(reported) }));
+
+    expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "opencode-go/glm-5.3" });
+  });
+
+  it("runs a script's model that cannot run on the parent's under fallbackModel parent, instead of failing (#480)", async () => {
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    childSessionReports({ model: parent });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => (provider === parent.provider && id === parent.id ? parent : undefined)),
+          getAll: vi.fn(() => [parent]),
+          getAvailable: vi.fn(() => [parent]),
+        },
+      }),
+      manager,
+    });
+
+    const failed = await host.spawnAgent(spawnRequest({ model: "nowhere/zzz-9" }));
+    expect(failed).toMatchObject({ ok: false, error: expect.stringContaining('Model not found: "nowhere/zzz-9"') });
+
+    setFallbackModel("parent");
+    try {
+      const reported: { modelId?: string; requestedModel?: string }[] = [];
+      await host.spawnAgent(spawnRequest({ model: "nowhere/zzz-9", onResolved: configCollector(reported) }));
+      expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "nowhere/zzz-9" });
+    } finally {
+      setFallbackModel(undefined);
+    }
+  });
+
+  it("falls back from a script's model that cannot run to the definition's model, not past it, under fallbackModel parent (#480)", async () => {
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "anthropic/claude-haiku-4-5" } as any]]));
+    childSessionReports({ model: haiku });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [parent, haiku].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [parent, haiku]),
+          getAvailable: vi.fn(() => [parent, haiku]),
+        },
+      }),
+      manager,
+    });
+    setFallbackModel("parent");
+    try {
+      await host.spawnAgent(spawnRequest({ agentType: "pinned", model: "nowhere/zzz-9" }));
+      expect(vi.mocked(runAgent).mock.calls.at(-1)?.[3]).toMatchObject({ model: haiku });
+    } finally {
+      setFallbackModel(undefined);
+    }
+  });
+
+  it("reads a script's model inherit as no model, so the agent file's pin runs", async () => {
+    const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "anthropic/claude-haiku-4-5" } as any]]));
+    childSessionReports({ model: haiku });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [haiku, parent].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [haiku, parent]),
+          getAvailable: vi.fn(() => [haiku, parent]),
+        },
+      }),
+      manager,
+    });
+
+    const result = await host.spawnAgent(spawnRequest({ agentType: "pinned", model: "inherit" }));
+
+    expect(result).not.toMatchObject({ ok: false });
+    expect(vi.mocked(runAgent).mock.calls[0]?.[3]).toMatchObject({ model: haiku });
   });
 
   it("says nothing about a level that was honoured", async () => {

@@ -19,7 +19,7 @@ import {
 } from "./agent-types.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
-import { resolveModel } from "./model-resolver.js";
+import { pinFallbackNote, resolveSpawnModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
 import {
   createOutputFilePath,
@@ -276,15 +276,13 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         worktreeAllowed: isWorktreeIsolationEnabled(),
         defaultRunInBackground: false,
       });
-      let model = ctx.model;
-      if (invocation.modelInput) {
-        const resolvedModel = resolveModel(invocation.modelInput, ctx.modelRegistry);
-        if (typeof resolvedModel === "string") {
-          if (invocation.modelFromParams) return textResult(resolvedModel, true);
-        } else {
-          model = resolvedModel;
-        }
-      }
+      // A model that cannot run falls back as `fallbackModel` says, and both
+      // the calling agent and lifecycle listeners are told, as the top-level
+      // Agent tool tells them (#480).
+      const spawnModel = resolveSpawnModel(config?.model, params.model, ctx.model, ctx.modelRegistry);
+      if (!spawnModel.ok) return textResult(spawnModel.error, true);
+      const { model, unresolved } = spawnModel;
+      const modelNote = pinFallbackNote(unresolved, model);
 
       // Same scopeModels policy as the top-level Agent tool — a nested spawn
       // must not escape the allowlist. A "warn" verdict proceeds silently:
@@ -293,9 +291,9 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         model,
         cwd: context.configCwd,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: invocation.modelFromParams,
+        callerSupplied: spawnModel.callerChose,
         agentLabel: config?.displayName ?? resolvedType,
-        modelInput: invocation.modelInput,
+        modelInput: spawnModel.input,
       });
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message, true);
 
@@ -318,6 +316,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           inheritContext: invocation.inheritContext,
           runInBackground: invocation.runInBackground,
           isolation: invocation.isolation,
+          ...(unresolved !== undefined ? { requestedModel: unresolved } : {}),
         },
         // Nested children are hidden from every reporting surface, so their spend
         // would otherwise be unattributable. Fold it into every ancestor's record:
@@ -392,7 +391,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           // Worktree isolation starts the agent asynchronously; surface its
           // failure as a tool error, like the synchronous throw used to.
           await context.manager.awaitStartup(id);
-          return textResult(`Nested agent started in background. Agent ID: ${id}`);
+          return textResult(`${modelNote}Nested agent started in background. Agent ID: ${id}`);
         }
 
         const { record } = await context.manager.spawnAndWait(
@@ -403,9 +402,9 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           { ...options, signal },
           attachTranscript,
         );
-        return textResult(formatRecord(record, "inline"), record.status === "error");
+        return textResult(modelNote + formatRecord(record, "inline"), record.status === "error");
       } catch (err) {
-        return textResult(err instanceof Error ? err.message : String(err), true);
+        return textResult(modelNote + (err instanceof Error ? err.message : String(err)), true);
       }
     },
   });

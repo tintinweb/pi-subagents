@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAvailableTypes, registerAgents, setFallbackSubagent, setToolDescriptionMode } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
+import { setFallbackModel } from "../src/model-resolver.js";
 import { setScopeModelsEnabled } from "../src/model-scope.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager, setMaxSubagentDepth } from "../src/nested-tools.js";
 import { encodeCwd } from "../src/output-file.js";
@@ -237,6 +238,62 @@ describe("child-safe nested Agent tools", () => {
       model: "anthropic/allowed",
     });
     expect(inScope.isError).toBe(false);
+  });
+
+  it("tells the parent and listeners when an agent file's pin falls back (#480)", async () => {
+    // The pin is registered, but no provider with auth serves it; the lookalike
+    // that is available must not stand in, so the child runs on the parent's model.
+    writeAgent("pinned", "model: opencode-go/glm-5.3\n");
+    registerAgents(loadCustomAgents(cwd));
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" };
+    const pinned = { provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" };
+    const flash = { provider: "ollama-cloud", id: "glm-5.3-flash:cloud", name: "GLM 5.3 Flash" };
+    const context = {
+      cwd,
+      model: parent,
+      modelRegistry: {
+        find: (provider: string, id: string) => [parent, pinned, flash].find(m => m.provider === provider && m.id === id),
+        getAll: () => [parent, pinned, flash],
+        getAvailable: () => [parent, flash],
+      },
+    } as any;
+    const note = 'Note: model "opencode-go/glm-5.3" is unavailable in this session; running on anthropic/claude-opus-4-6.';
+    const [agent] = tools();
+    const params = { subagent_type: "pinned", description: "d", prompt: "go" };
+
+    const foreground = await agent.execute("call-1", params, undefined, undefined, context);
+    expect(foreground.content[0].text.startsWith(`${note}\n\n`)).toBe(true);
+    expect(spawnAndWait.mock.calls[0][4]).toMatchObject({ model: parent, invocation: { requestedModel: "opencode-go/glm-5.3" } });
+
+    const background = await agent.execute("call-2", { ...params, run_in_background: true }, undefined, undefined, context);
+    expect(background.content[0].text).toBe(`${note}\n\nNested agent started in background. Agent ID: child-2`);
+
+    spawnAndWait.mockRejectedValueOnce(new Error("worktree failed"));
+    const failed = await agent.execute("call-err", params, undefined, undefined, context);
+    expect(failed).toMatchObject({ isError: true });
+    expect(failed.content[0].text).toBe(`${note}\n\nworktree failed`);
+
+    // A pin that runs says nothing about models.
+    const resolved = await agent.execute("call-3", params, undefined, undefined, {
+      ...context,
+      modelRegistry: { ...context.modelRegistry, getAvailable: () => [parent, pinned, flash] },
+    });
+    expect(resolved.content[0].text).not.toContain("Note: model");
+    expect(spawnAndWait.mock.calls.at(-1)[4].invocation).not.toHaveProperty("requestedModel");
+
+    // The agent file is authoritative: a model the caller named is ignored even
+    // when the pin cannot run, unless fallbackModel is caller.
+    const callerParams = { ...params, model: "ollama-cloud/glm-5.3-flash:cloud" };
+    const ignored = await agent.execute("call-4", callerParams, undefined, undefined, context);
+    expect(ignored.content[0].text.startsWith(`${note}\n\n`)).toBe(true);
+    setFallbackModel("caller");
+    try {
+      const asked = await agent.execute("call-5", callerParams, undefined, undefined, context);
+      expect(asked.content[0].text).toContain("running on ollama-cloud/glm-5.3-flash:cloud.");
+      expect(spawnAndWait.mock.calls.at(-1)[4]).toMatchObject({ model: flash, invocation: { requestedModel: "opencode-go/glm-5.3" } });
+    } finally {
+      setFallbackModel(undefined);
+    }
   });
 
   it("queues a steer for an owned child whose session is not ready yet", async () => {

@@ -385,7 +385,7 @@ All fields are optional — sensible defaults for everything.
 | `memory` | — | Persistent agent memory scope: `project`, `local`, or `user`. Auto-detects read-only agents |
 | `disallowed_tools` | — | Comma-separated tools to deny even if extensions provide them. Claude Code's `disallowedTools` key and tool names (`Write`, `Glob`) work too |
 | `isolation` | — | Set to `worktree` to run in an isolated git worktree, or `off` to refuse one even when the caller passes `isolation: "worktree"` (frontmatter is authoritative). Workflow scripts are the exception: as in Claude Code, only their `agent()` option decides. `none`, `no`, and `false` are accepted spellings of `off` |
-| `model` | inherit parent | Model — `provider/modelId` or fuzzy name (`"haiku"`, `"sonnet"`). Resolved tolerantly (`.`/`-` and a trailing date stamp are interchangeable) and falls back to the same model under another provider if the named one doesn't have it |
+| `model` | inherit parent | Model — `provider/modelId`, a model id, or a name (`"haiku"`, `"sonnet"`); `inherit`, Claude Code's spelling, sets none. Outranks an `Agent` call's `model`. How it matches and what runs when it can't: [Model Selection](#model-selection) |
 | `thinking` | inherit | off, minimal, low, medium, high, xhigh, max — actual availability depends on your pi version and model; pi clamps unsupported levels down |
 | `max_turns` | unlimited | Max agentic turns before graceful shutdown. `0` or omit for unlimited |
 | `persist_session` | `subagents.json` `rememberAgents` (default `true`) | Persist this subagent as a normal pi session instead of keeping the session in memory only; overrides the `rememberAgents` project default in both directions. It is saved where [`sessionLayout`](#persistent-settings) says: by default in a folder named after the spawning session, out of `/resume` and `pi --continue`. The subagent's `.output` transcript is still written either way unless `output_transcript: false` |
@@ -400,13 +400,13 @@ All fields are optional — sensible defaults for everything.
 | `isolated` | `false` | Hermetic specialist mode: forces `extensions: false` + `skills: false` + drops `ext:` selectors. Only built-in tools. Context files are unaffected (see `no_context_files`). Distinct from `isolation: worktree` (filesystem) |
 | `enabled` | `true` | Set to `false` to disable an agent (useful for hiding a default agent per-project) |
 
-Frontmatter is authoritative. If an agent file sets `model`, `thinking`, `max_turns`, `inherit_context`, `run_in_background`, `isolated`, or `isolation`, those values are locked for that agent. `Agent` tool parameters only fill fields the agent config leaves unspecified. Other spawn paths differ per field:
+Frontmatter is authoritative. If an agent file sets `model`, `thinking`, `max_turns`, `inherit_context`, `run_in_background`, `isolated`, or `isolation`, those values are locked for that agent. `Agent` tool parameters only fill fields the agent config leaves unspecified (for `model`, see [Model Selection](#model-selection)). Other spawn paths differ per field:
 
 - `isolated` holds on every spawn path, including `@handle` mentions, workflows and [cross-extension RPC](https://github.com/tintinweb/pi-subagents/blob/master/docs/rpc.md).
 - `isolation` holds on every path except workflows: as in Claude Code, only the script's `agent()` option decides there.
 - `inherit_context` holds wherever you start the agent from this session: `Agent` tool and nested spawns, and `@handle` mentions in either mode. Spawns another caller starts are its caller's to decide, as in Claude Code, where only a fork inherits the conversation: workflow children and scheduled runs never inherit, and an RPC caller opts in with `inheritContext`.
 
-**Forgiving `model:` resolution.** A `model:` pin is matched against pi's model registry tolerantly, so cosmetic id variations don't silently drop the agent back to the parent's model: `.` and `-` are treated as equivalent in version numbers (`claude-haiku-4.5` ≡ `claude-haiku-4-5`), a trailing `-YYYYMMDD` date stamp is optional (`anthropic/claude-haiku-4-5-20251001` matches an undated registry id and vice-versa), and a `provider/modelId` whose named provider doesn't carry that model retries the bare id against every provider. Precedence is **exact → fuzzy under the named provider → same model under any provider → unavailable**, so an exact match always wins and dated snapshots aren't conflated. If nothing resolves, the pin can't run and the agent inherits the parent model — `/agents → Agent types` flags this case as `(unavailable, fallback: inherit)` and shows the resolved target `(→ provider/id)` when resolution lands on a different provider or version than configured. (This is distinct from [Model Scope](#model-scope) enforcement, which matches the `enabledModels` allowlist by *exact* entry.)
+**`model:`** — which model runs, how a name matches, and what runs when the model can't: [Model Selection](#model-selection).
 
 ### Nested subagents
 
@@ -543,7 +543,7 @@ Launch a sub-agent.
 | `description` | string | yes | Short 3-5 word summary (shown in UI) |
 | `name` | string | no | Memorable name for this agent (`auth-audit`), addressable as `@name` and accepted by `steer_subagent`/`get_subagent_result`. Additive — the type-derived handle is still assigned |
 | `subagent_type` | string | yes | Agent type (built-in or custom) |
-| `model` | string | no | Model — `provider/modelId` or fuzzy name (`"haiku"`, `"sonnet"`). Resolved tolerantly (`.`/`-` and a trailing date stamp interchangeable) with provider fallback |
+| `model` | string | no | Model — `provider/modelId`, a model id, or a name (`"haiku"`, `"sonnet"`); `"inherit"` means none, as if omitted. An agent file's `model:` outranks it. See [Model Selection](#model-selection) |
 | `thinking` | string | no | Thinking level: off, minimal, low, medium, high, xhigh, max (availability depends on pi version and model) |
 | `max_turns` | number | no | Max agentic turns. Omit for unlimited (default) |
 | `run_in_background` | boolean | no | Defaults to `true`; `false` blocks and returns the result inline, until [`ctrl+b`](#sending-a-foreground-agent-to-the-background) hands it to the background |
@@ -698,7 +698,7 @@ Settings                                    ← max concurrency (background, for
 ```
 
 - **Running agents** — select one to open its live conversation viewer. Nested subagents are listed indented under their parent (`├`/`└`), as in [FleetView](#fleetview), and stay here after they finish. While it's still running, press `Enter` to open the steering composer, then `Enter` again to send a message that redirects the agent (same mechanism as the `steer_subagent` tool; `Esc` or an empty submit returns). On a live foreground run, press `b` to hand the same session and in-flight work to the background without stopping or restarting it — the blocked `Agent` call returns the agent ID and the run notifies on completion like any background agent. Press `x` (then `x` again to confirm) to stop/abort it — including **background** agents, which a global Esc can't unambiguously target (Esc still stops a blocking foreground `Agent` call, but no longer reaches one that has been handed off — `x` here does). A stopped agent reports its partial output flagged as incomplete, not as a completion. `m` cycles how much of the transcript renders as Markdown — see [Viewer markdown](#persistent-settings).
-- **Agent types** — unified list with source indicators: `•` (project), `◦` (global), `▪` ([package](docs/packages.md)), `✕` (disabled), explained by a legend naming only the badges actually on screen. Each row shows the agent's model, and the highlighted agent's full description appears below the list — prefixed with the declaring package's name for a `▪` agent, since the badge alone doesn't say *which* package. The model column flags `(unavailable, fallback: inherit)` when a configured model can't be resolved (it would silently inherit the parent model), and shows `(→ provider/id)` when it resolves to a different provider or version than configured. Select an agent to manage it:
+- **Agent types** — unified list with source indicators: `•` (project), `◦` (global), `▪` ([package](docs/packages.md)), `✕` (disabled), explained by a legend naming only the badges actually on screen. Each row shows the agent's model, and the highlighted agent's full description appears below the list — prefixed with the declaring package's name for a `▪` agent, since the badge alone doesn't say *which* package. The model column flags `(unavailable, fallback: inherit)` when a configured model can't be resolved (the agent would run on the parent's model; with [`fallbackModel`](#persistent-settings) set, the label names that fallback instead, which applies to agents the `Agent` tool or a workflow starts), and shows `(→ provider/id)` when it resolves to a different provider or version than configured. Select an agent to manage it:
   - **Default agents** (no override): Eject (export as `.md`), Disable
   - **Default agents** (ejected/overridden): Edit, Disable, Reset to default, Delete
   - **Custom agents**: Edit, Disable, Delete
@@ -759,6 +759,60 @@ When background agents complete, they notify the main agent. As in Claude Code, 
 **Configuration:**
 - Configure join mode in `/agents` → Settings → Join mode
 
+## Model Selection
+
+Every agent runs on one model, chosen as below. The `model` rows under [Frontmatter Fields](#frontmatter-fields) and the [`Agent` tool](#agent), and the [workflow](https://github.com/tintinweb/pi-subagents/blob/master/docs/workflows.md) and [RPC](https://github.com/tintinweb/pi-subagents/blob/master/docs/rpc.md) guides, point here.
+
+### Which model runs
+
+The first that applies, per spawn path:
+
+| Spawn | Model |
+|---|---|
+| `Agent` tool, nested agents, `@handle` mentions under the default `agentMentions: "model"` | the agent file's `model:`, then the call's `model`, then the parent's model. The agent file is authoritative: a call's `model` only applies when the file sets none |
+| Workflow `agent({ model })` | the script's `model`, then the agent definition's `model:`, then the parent's model |
+| RPC spawn (`subagents:rpc:spawn`) | `options.model`, then the agent file's `model:`, then the parent's model |
+| Scheduled job | the job's `model`, then the agent file's `model:`, then the parent's model |
+| `@handle` mention under `agentMentions: "direct"` | the agent file's `model:`, then the parent's model |
+
+The parent's model is the model of whoever starts the agent: your session's for an agent you start, the spawning agent's for a nested one. `inherit` (Claude Code's spelling) or a blank, anywhere above, is no model.
+
+### How a model is matched
+
+A model is `provider/modelId`, a model id, or a name, compared case-insensitively against the models a provider with auth serves. An available `provider/modelId` written exactly always wins.
+
+- **A model id pi's catalog registers** (`claude-haiku-4-5`, `anthropic/claude-haiku-4-5-20251001`) runs only that model: under the named provider when it is available, else under any provider that serves it. It never runs a lookalike: `opencode-go/glm-5.3` with that provider out of auth does not run `ollama-cloud/glm-5.3-flash:cloud`. Other spellings of the same model count:
+  - `.` and `-` in version numbers (`claude-haiku-4.5` ≡ `claude-haiku-4-5`);
+  - a trailing date stamp, `-YYYYMMDD` or `-YYYY-MM-DD`, is optional, unless the catalog lists another snapshot of that model, as it does for `gpt-4o`; a dated pin keeps its own snapshot, and two different dates never match;
+  - a gateway's vendor path (`openrouter/anthropic/claude-sonnet-4` ≡ Anthropic's `claude-sonnet-4`);
+  - Bedrock's spelling (`us.anthropic.claude-haiku-4-5-20251001-v1:0` ≡ `claude-haiku-4-5`), preferring a `global.` or unprefixed id over a region-bound one such as `au.`;
+  - a provider whose display name spells the id (Bedrock's `meta.llama3-1-8b-instruct-v1:0`, "Llama 3.1 8B Instruct", for `llama-3.1-8b-instruct`).
+- **Anything else is a name**, matched among the named provider's models first (`anthropic/opus` stays on Anthropic), then under any provider, preferring an id not bound to a Bedrock geography:
+  - **Without a version number** it names a family and finds its newest release: `haiku` the newest Haiku, `qwen max` the newest Qwen Max. One word must be a word of the model's id or name, version numbers aside (`qwen` finds `qwen3.8-max`, `mo` does not find `moonshotai/kimi-k3`); several must end the name, version numbers aside, so `gpt-audio` never runs `gpt-audio-mini`. A registered id without a version number (`codestral`, `mistral-large`) that no available provider serves is matched this way too.
+  - **With a version number** it may leave out leading words but must match through to the end, where only later point releases may follow: `Opus 4.6` finds Claude Opus 4.6, and `opus 4` finds Opus 4 itself if available, else the newest Opus 4.x; `claude-opus-6`, if pi's catalog doesn't list it, finds nothing rather than Opus 4.6, `gpt-6` does not run `gpt-6-sol`, and `llama 3.3` none of its sizes.
+  - **After a provider written with a space** (`anthropic opus 4.6`), only that provider's own models, served by it or elsewhere, models whose id or name carries its name, or a model the rest of the name spells exactly (Cerebras' `GPT OSS 120B` for `OpenAI GPT OSS 120B`).
+- **An agent file's `model:` on an RPC spawn, a scheduled job or a direct mention** is matched only as an exact `provider/modelId`, case included.
+
+### When the model can't run
+
+A model that matches nothing gets `Model not found: "<input>".`, with the reason and the available models. The reason says when the model is registered but no provider with auth serves it in this session (or auth was added after the session started), names the lookalike it refused to substitute, or names the nearest model to a name that matched none.
+
+What runs instead is the [`fallbackModel`](#persistent-settings) setting's choice:
+
+| `fallbackModel` | An agent file's `model:` can't run | A caller's `model` can't run |
+|---|---|---|
+| unset | the parent's model | `Model not found` |
+| `parent` | the parent's model | what runs when no model is asked for: the agent file's model in a workflow or an RPC spawn, where the caller's outranks it, else the parent's |
+| `caller` | as if the agent file set none: the caller's `model`, else the parent's; `Model not found` if the caller's can't run either | `Model not found` |
+| `none` | `Model not found` | `Model not found` |
+| a model, e.g. `anthropic/claude-haiku-4-5` | that model | that model |
+
+A caller's `model` is an `Agent` call's, a workflow's `agent({ model })` or an RPC spawn's `options.model`. A fallback model that can't run either is an error naming the setting, not a second guess. Use `none` when an agent must never run on a model its file didn't name, and a cheap model when the parent's model would be the expensive one to fall back to.
+
+A fallback is never silent. The agent's card names the model asked for beside the one it runs on (`opus 4.6 (asked opencode-go/glm-5.3)`), the `Agent` tool's result opens with a note naming both, and lifecycle events carry it as `requestedModel` ([agent fields](#agent-fields)). `/agents → Agent types` marks an agent file's `model:` that can't run as `(unavailable, fallback: inherit)`, or names the configured fallback, and shows `(→ provider/id)` when it resolves to a different provider or version than written.
+
+Not covered: an agent file's `model:` on an RPC spawn, a scheduled job or a direct mention (including a `"model"`-mode mention whose off-screen turn could not run, so it started directly) that can't run falls back to the parent's model without reporting it, whatever `fallbackModel` says, and a scheduled job's own `model` that can't run is dropped, so the agent's default runs.
+
 ## Model Scope
 
 **Opt-in:** off by default. Enable via `/agents → Settings → Scope models`.
@@ -769,12 +823,13 @@ When on, each subagent spawn's effective model is validated against pi's own `en
 
 | Model source | Out-of-scope behavior |
 |---|---|
-| Caller-supplied via `Agent({ model: "..." })` | Hard error returned to the orchestrator, listing allowed models |
+| Caller-supplied via `Agent({ model: "..." })`, including when it runs because the agent file's pin cannot resolve under `fallbackModel: "caller"` | Hard error returned to the orchestrator, listing allowed models |
 | Caller-supplied via cross-extension RPC (`subagents:rpc:spawn`, e.g. pi-tasks `TaskExecute`) | Hard error returned to the calling extension, listing allowed models |
 | Pinned in agent frontmatter | Warning toast + the pinned model runs (frontmatter is authoritative) |
 | Parent-inherited (neither set) | Warning toast + parent's model runs |
+| A model the [`fallbackModel`](#persistent-settings) setting names | Warning toast + that model runs (it is your configuration, not the orchestrator's choice) |
 
-**Design:** `scopeModels` is a guardrail against the orchestrator picking unexpected models at runtime, not a hard policy against user-level config. The "frontmatter is authoritative" guarantee from v0.5.1 still holds for `model:` — caller params can't override frontmatter, and frontmatter pins run even when out of scope (with a visible warning).
+**Design:** `scopeModels` is a guardrail against the orchestrator picking unexpected models at runtime, not a hard policy against user-level config. The "frontmatter is authoritative" guarantee from v0.5.1 still holds for `model:` on the `Agent` tool and nested agents — an `Agent` call's `model` can't override a frontmatter pin that resolves (workflows, RPC and scheduled jobs differ: see [Model Selection](#which-model-runs)) — and frontmatter pins run even when out of scope (with a visible warning).
 
 **Nested spawns** ([nested subagents](#nested-subagents)) apply the same table against the parent's config root. The hard-error case is identical; the warning cases proceed silently, since a subagent session has no UI to toast to.
 
@@ -784,7 +839,7 @@ When on, each subagent spawn's effective model is validated against pi's own `en
 
 ## Persistent Settings
 
-Runtime tuning values set via `/agents` → Settings (max background concurrency, max foreground concurrency, max nested concurrency, nested depth, default max turns, grace turns, headless wait, fallback agent, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, package agents on/off, package workflows on/off, agent mentions on/off, remember agents on/off, subagent session layout per-parent/flat, output transcript on/off, tool description full/compact/custom, Agent tool exposure on/off, workflow tool exposure skill/inline/deferred, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
+Runtime tuning values set via `/agents` → Settings (max background concurrency, max foreground concurrency, max nested concurrency, nested depth, default max turns, grace turns, headless wait, fallback agent, fallback model, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, package agents on/off, package workflows on/off, agent mentions on/off, remember agents on/off, subagent session layout per-parent/flat, output transcript on/off, tool description full/compact/custom, Agent tool exposure on/off, workflow tool exposure skill/inline/deferred, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
 
 - **Global:** `~/.pi/agent/subagents.json` — your machine-wide defaults.
 - **Project:** `<cwd>/.pi/subagents.json` — per-project overrides.
@@ -804,6 +859,8 @@ A row whose value comes from a settings file is tagged with that file (`project`
 **Nested depth** (`maxSubagentDepth`, default `2`): the hard ceiling on [nested delegation](#nested-subagents), counted from the main session (main = 0, its subagents = 1). `0` or `1` disables nested subagents entirely, even for agents that set `allowed_subagents` — see the [depth table](#nested-subagents). Read when a subagent session is built, so a change applies to agents started after it.
 
 **Fallback agent** (`fallbackSubagent`, default `general-purpose`): the agent used when a caller-supplied `subagent_type` doesn't resolve to exactly one enabled agent — unknown, disabled, or ambiguous because two agents differ only by case. Name any enabled agent to route those calls there instead, or set `none` for **strict**, fail-closed dispatch: the call is refused with an error listing the available types, and nothing spawns. Strict mode matters most for background and scheduled calls, which would otherwise start executing a substituted agent before the caller learns anything. Also settable from `/agents → Settings → Fallback agent`. The boolean `false` is accepted as a spelling of `none`, because it would otherwise be dropped as the wrong type and silently leave the permissive default in place. Every other value is read as an agent name, so a mistaken `off` fails loudly at dispatch rather than meaning one thing in the settings file and another in the resolver. A fallback agent that is itself unknown or disabled is a misconfiguration and is reported rather than quietly replaced. Note the default is unchanged and stays permissive by design: with `disableDefaultAgents` and no `general-purpose` of your own, an unresolvable type still resolves to a built-in config carrying *all* tools — set `none` (or name one of your own agents) to close that.
+
+**Fallback model** (`fallbackModel`, unset by default): what runs when the model asked for can't run — unset (the parent's model for an agent file's `model:`, an error for a caller's `model`), `parent`, `caller`, `none`, or a model to run instead. Each value is described under [When the model can't run](#when-the-model-cant-run). `false` is accepted as `none`, as for `fallbackSubagent`. Also settable from `/agents → Settings → Fallback model`, which cycles through those values and your [scoped models](#model-scope) that name one available model; any other model can be set in the file.
 
 **Strict agent files** (`strictAgentFiles`, default `false`): when on, an unreadable or unparseable [agent file](#custom-agents) aborts extension load at startup and names the file, instead of being skipped with a warning — so a checked-in `.pi/agents/` can't silently fall through to a same-named agent from another location. Startup only: the mid-session reload that runs on each `Agent` call and workflow run keeps warning either way, since a bad edit shouldn't kill a session on an unrelated spawn. Also settable from `/agents → Settings → Strict agent files`.
 
@@ -945,7 +1002,7 @@ Agent lifecycle events are emitted via `pi.events.emit()` so other extensions ca
 | `subagents:completed` | Agent finished successfully (background and foreground) | [agent fields](#agent-fields) |
 | `subagents:failed` | Agent errored, stopped, or aborted (background and foreground) | [agent fields](#agent-fields); `status` is `error`, `stopped` or `aborted` |
 | `subagents:steered` | Steering message accepted from any path (`steer_subagent`, `@handle`, the viewers, `subagents:rpc:steer`) — fires for a *queued* steer as well as a delivered one | [agent fields](#agent-fields), `message` |
-| `subagents:usage` | Every assistant message any agent spends on — top-level, nested and workflow children alike, live while it runs | Always: `id`, `type`, `description`, `depth`, `usage` (that one message's spend as a pi `Usage`; never emitted for a message that spent nothing). Omitted when unknown, never `undefined`: `model` (`provider/id`) and `thinking` (the effective level) until the session has reported them; `requestedThinking`, only when the agent did not get the level it asked for; `parentAgentId`, nested agents only; `workflowId`, a workflow's agents only |
+| `subagents:usage` | Every assistant message any agent spends on — top-level, nested and workflow children alike, live while it runs | Always: `id`, `type`, `description`, `depth`, `usage` (that one message's spend as a pi `Usage`; never emitted for a message that spent nothing). Omitted when unknown, never `undefined`: `model` (`provider/id`) and `thinking` (the effective level) until the session has reported them; `requestedThinking`, only when the agent did not get the level it asked for; `requestedModel`, likewise for the model; `parentAgentId`, nested agents only; `workflowId`, a workflow's agents only |
 | `subagents:compacted` | Agent's session successfully compacted | [agent fields](#agent-fields), `reason` (`"manual"` / `"threshold"` / `"overflow"`), `tokensBefore`, `compactionCount` |
 | `subagents:child:session-created` | An agent's session exists and its extensions are about to load: synchronously, before the child's own `session_start`, for every agent (top-level, nested, workflow) and again when an evicted agent is reopened. Lets an extension recognize a subagent session from inside it, e.g. a permission extension forwarding the child's prompts ([details](docs/rpc.md#child-sessions)) | [agent fields](#agent-fields), `sessionId`, `parentSessionId` (the spawning session: the main one, or a nested agent's parent agent's) |
 | `subagents:child:bound` | The child's extensions have loaded; not emitted when loading failed | Same as `session-created` |
@@ -967,6 +1024,8 @@ Every agent-lifecycle event (`created`, `started`, `completed`, `failed`, `steer
 |---|---|
 | `id`, `type`, `description`, `status`, `depth` (top-level = 1), `startedAt`, `durationMs` (time so far, until the agent finishes), `toolUses` | Always |
 | `completedAt` | Once the agent has finished |
+| `model` | The model the agent runs on, as `provider/id`, once known |
+| `requestedModel` | The model asked for that is not the one running, as written: a pin or a caller's `model` that could not resolve, when the agent runs on another as [`fallbackModel`](#persistent-settings) says, or a caller's `model` that the agent file's pin outranked (top-level `Agent` tool only). Only in those cases, and only for an agent the `Agent` tool or a workflow started, or an RPC spawn whose `options.model` fell back (see [Model Selection](#model-selection) for the paths that do not report it) |
 | `result`, `error` | When the run produced them |
 | `structuredJson` | The validated `StructuredOutput` report as JSON text. Only when the spawn passed a schema (`options.structuredOutput`) and the agent produced a valid report. Use it instead of parsing `result`, which is prose and can have extra text appended, such as the worktree branch note |
 | `sessionFile` | The agent's pi session file. Only when the session is saved to disk |
@@ -1070,7 +1129,7 @@ pi.events.emit("subagents:rpc:spawn", {
 
 `options` is the manager's spawn-option object, not the `Agent` tool's parameter schema — the background flag is `isBackground`, and the tool's snake_case `run_in_background` is forwarded verbatim and ignored. Every RPC spawn returns its id immediately and runs detached either way; `isBackground: true` is what makes the agent occupy one of the `maxConcurrent` slots (and queue behind them when they are full). It does not affect `subagents:created`, which is never emitted for an RPC spawn at all — the first event you see for one is `subagents:started`. Leaving it unset starts the agent immediately regardless of the limit. `maxConcurrentForeground` never applies here whatever `isBackground` says: it bounds only spawns a caller is blocking on inline, and every RPC spawn is detached. A top-level RPC spawn renders in the widget and FleetView while it runs, with the same live tool activity and turn counter an `Agent`-tool spawn gets — only an explicit `isBackground: false` is dropped by the widget's default `background` mode, the way a foreground `Agent` call is. Nested spawns stay hidden from the widget; FleetView lists them under their parent.
 
-`options.model` accepts either a `Model` object (e.g. `ctx.model`) or a `"provider/modelId"` string — strings are resolved against `ctx.modelRegistry` at the RPC boundary, so cross-extension callers can forward serializable values without losing auth context. Resolution is fuzzy, so a bare `"sonnet"` can land on a provider you never named: with [Model Scope](#model-scope) on, an override that resolves outside `enabledModels` is refused with an error envelope listing the allowed models, exactly as a caller-supplied `Agent({ model })` is. `null` means unset — the agent inherits, same as omitting the field.
+`options.model` accepts either a `Model` object (e.g. `ctx.model`) or a `"provider/modelId"` string — strings are resolved against `ctx.modelRegistry` at the RPC boundary, so cross-extension callers can forward serializable values without losing auth context. Resolution is fuzzy, so a bare `"sonnet"` can land on a provider you never named: with [Model Scope](#model-scope) on, an override that resolves outside `enabledModels` is refused with an error envelope listing the allowed models, exactly as a caller-supplied `Agent({ model })` is. `null` and `"inherit"` mean unset — the agent inherits, same as omitting the field. A string that names a registered model id resolves only to that model, so a caller that pinned one gets the `Model not found` envelope, with the reason, rather than a run on a lookalike, unless [`fallbackModel`](#persistent-settings) is `parent` or names a model to run instead. See [Model Selection](#model-selection).
 
 `options.cwd` (absolute path to an existing directory — anything else returns an error envelope; `null` means unset) runs the agent in a different working directory than the parent session. Its tools operate there and the prompt's environment block describes it, but **`.pi` config still loads from the parent session's project** — the target directory's `.pi` extensions never execute, and its agents/skills/settings are not picked up. Combined with `isolation: "worktree"`, the worktree is created *from* the target directory's repo, the agent works at the equivalent subdirectory inside the copy (a monorepo-package cwd stays scoped to that package), and the resulting `pi-agent-*` branch lands in that repo — the completion message names it. On session end, worktree registrations are pruned in every repo that received one; only a hard crash can leave a stale entry (then: `git worktree prune` in the target repo). Agents with `memory:` keep reading/writing the parent project's memory.
 
@@ -1303,7 +1362,7 @@ src/
 
   # Invocation surface
   invocation-config.ts # Shared tool-parameter schemas (isolation, join, thinking, ...)
-  model-resolver.ts   # Model resolution: exact provider/modelId with fuzzy fallback
+  model-resolver.ts   # Model resolution: a model id resolves only to that model, a name fuzzily
   enabled-models.ts   # Read pi's enabledModels settings (project over global)
   model-scope.ts      # scopeModels allowlist policy, shared by top-level and nested tools
   mention.ts          # `@handle message` grammar: suggestion triggers and send parsing

@@ -27,6 +27,18 @@ export interface SubagentInfo {
   parentAgentId?: string;
   /** The workflow run that spawned this one. */
   workflowId?: string;
+  /**
+   * The model the agent runs on, as `provider/id`, once known; the same value
+   * as `subagents:usage`'s `model`.
+   */
+  model?: string;
+  /**
+   * The model that was asked for and is not the one running, as written: an
+   * agent file's pin that could not resolve, so the agent fell back to the
+   * caller's model or the parent's, or a caller's `model` that the agent file's
+   * pin outranked.
+   */
+  requestedModel?: string;
   startedAt: number;
   completedAt?: number;
   /** Until `completedAt`, the time elapsed so far. */
@@ -94,6 +106,8 @@ export function toSubagentInfo(record: AgentRecord, now = Date.now()): SubagentI
     depth: record.depth ?? 1,
     ...(record.parentAgentId !== undefined ? { parentAgentId: record.parentAgentId } : {}),
     ...(record.workflowId !== undefined ? { workflowId: record.workflowId } : {}),
+    ...(record.invocation?.modelId !== undefined ? { model: record.invocation.modelId } : {}),
+    ...(record.invocation?.requestedModel !== undefined ? { requestedModel: record.invocation.requestedModel } : {}),
     startedAt: record.startedAt,
     ...(record.completedAt !== undefined ? { completedAt: record.completedAt } : {}),
     durationMs: (record.completedAt ?? now) - record.startedAt,
