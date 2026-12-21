@@ -389,9 +389,8 @@ export interface AgentInvocation {
   requestedThinking?: EffectiveThinkingLevel;
   /**
    * The model that was asked for and did not run, as written: the caller's
-   * `model` parameter when an agent file's pin won, or the agent file's pin when
-   * it could not resolve and the agent fell back to the caller's model or the
-   * parent's.
+   * `model` parameter when an agent file's pin won, or a pin or caller's model
+   * that could not resolve, when the agent ran on another as `fallbackModel` says.
    */
   requestedModel?: string;
   maxTurns?: number;

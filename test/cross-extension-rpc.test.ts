@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type EventBus, FEATURES, PROTOCOL_VERSION, type RpcDeps, registerRpcHandlers, type SpawnCapable, STOP_SETTLE_TIMEOUT_MAX_MS, STOP_SETTLE_TIMEOUT_MS, type WorkflowReader } from "../src/cross-extension-rpc.js";
+import { setFallbackModel } from "../src/model-resolver.js";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "../src/model-scope.js";
 import type { WorkflowDetail, WorkflowInfo } from "../src/workflow-info.js";
 
@@ -767,6 +768,52 @@ describe("cross-extension RPC", () => {
       expect(manager.spawn).not.toHaveBeenCalled();
     });
 
+    it("runs the fallbackModel setting's model instead of a model string that can't run (#480)", async () => {
+      setFallbackModel("gpt-5.5");
+      try {
+        registerRpcHandlers(deps);
+        const reply = vi.fn();
+        events.on("subagents:rpc:spawn:reply:req-m3f", reply);
+        events.emit("subagents:rpc:spawn", {
+          requestId: "req-m3f", type: "general-purpose", prompt: "x",
+          options: { model: "nope/does-not-exist" },
+        });
+
+        await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+        expect(reply).toHaveBeenCalledWith({ success: true, data: { id: "agent-42" } });
+        expect(manager.spawn).toHaveBeenCalledWith(
+          deps.pi, ctx, "general-purpose", "x",
+          { model: fakeModel, invocation: { requestedModel: "nope/does-not-exist" } },
+        );
+      } finally {
+        setFallbackModel(undefined);
+      }
+    });
+
+    it("drops a model string that can't run under fallbackModel parent, so the agent's default runs (#480)", async () => {
+      // The runner then runs what it runs with no override: the agent file's
+      // model, else the parent's, rather than skipping past the agent file.
+      setFallbackModel("parent");
+      ctx = { ...ctx, model: fakeModel };
+      try {
+        registerRpcHandlers(deps);
+        const reply = vi.fn();
+        events.on("subagents:rpc:spawn:reply:req-m3p", reply);
+        events.emit("subagents:rpc:spawn", {
+          requestId: "req-m3p", type: "general-purpose", prompt: "x",
+          options: { model: "nope/does-not-exist" },
+        });
+
+        await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+        expect(manager.spawn).toHaveBeenCalledWith(
+          deps.pi, ctx, "general-purpose", "x",
+          { model: undefined, invocation: { requestedModel: "nope/does-not-exist" } },
+        );
+      } finally {
+        setFallbackModel(undefined);
+      }
+    });
+
     it("treats an explicit null model as no override at all", async () => {
       // A JSON-forwarding caller can serialize an unset field as null. The
       // runner reads `options.model ?? default`, so null means "inherit" —
@@ -886,6 +933,19 @@ describe("cross-extension RPC", () => {
       expect(call.error).toContain('"sonnet"');
       expect(call.error).toContain("  openai-codex/gpt-5.5");
       expect(manager.spawn).not.toHaveBeenCalled();
+    });
+
+    it("warns, rather than refusing, when the fallbackModel setting names an out-of-scope model (#480)", async () => {
+      const notify = vi.fn();
+      ctx = { ...ctx, ui: { notify } };
+      setFallbackModel("anthropic/claude-sonnet-4");
+      try {
+        const call = await spawn("req-sc-fb", "nowhere/zzz-9");
+        expect(call.success).toBe(true);
+        expect(notify).toHaveBeenCalledWith(expect.stringContaining("anthropic/claude-sonnet-4"), "warning");
+      } finally {
+        setFallbackModel(undefined);
+      }
     });
 
     it("refuses an out-of-scope Model object override too", async () => {

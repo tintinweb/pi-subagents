@@ -44,46 +44,104 @@ export function modelOrInherit(model: string | undefined): string | undefined {
 }
 
 /**
- * What the calling model is told when an agent file's pin could not resolve and
- * the agent fell back to `model` (the caller's or the parent's): one wording for the top-level
- * and the nested `Agent` tool, so a run on the fallback cannot pass for a run on
- * the pin (#480). Empty when the pin ran.
+ * What the calling model is told when the model asked for could not resolve and
+ * the agent runs on another: one wording for the top-level and the nested
+ * `Agent` tool, so a run on the fallback cannot pass for a run on the model
+ * asked for (#480). Empty when that model ran.
  */
-export function pinFallbackNote(pin: string | undefined, model: { provider: string; id: string } | undefined): string {
-  if (pin === undefined) return "";
-  return `Note: model "${pin}" is unavailable in this session; running on ${model ? `${model.provider}/${model.id}` : "the parent's model"}.\n\n`;
+export function pinFallbackNote(asked: string | undefined, model: { provider: string; id: string } | undefined): string {
+  if (asked === undefined) return "";
+  return `Note: model "${asked}" is unavailable in this session; running on ${model ? `${model.provider}/${model.id}` : "the parent's model"}.\n\n`;
+}
+
+/** `fallbackModel` values that are not a model. */
+export const FALLBACK_MODEL_POLICIES = ["parent", "caller", "none"] as const;
+
+/**
+ * What runs when the model asked for cannot (`fallbackModel` in
+ * `subagents.json`). Unset keeps the released behavior: an agent file's pin
+ * that cannot run falls back to the parent's model, and a caller's model that
+ * cannot run is an error. `parent` makes both the parent's model, `caller`
+ * treats a failed pin as no pin, `none` makes both an error, and any other
+ * value is a model to run instead.
+ */
+let fallbackModel: string | undefined;
+export function getFallbackModel(): string | undefined {
+  return fallbackModel;
+}
+export function setFallbackModel(v: string | undefined): void {
+  fallbackModel = v?.trim() || undefined;
+}
+
+/**
+ * How `/agents → Agent types` marks an agent file's pin that cannot run: what
+ * runs instead under `fallback` (see {@link setFallbackModel}). `caller` is the
+ * caller's model when there is one, else the parent's.
+ */
+export function unavailablePinLabel(fallback: string | undefined): string {
+  const word = fallback?.toLowerCase();
+  if (word === "none") return "(unavailable, no fallback)";
+  if (word === undefined || word === "parent") return "(unavailable, fallback: inherit)";
+  return `(unavailable, fallback: ${fallback})`;
 }
 
 /**
  * The model a spawn runs on. An agent file's `pin` outranks the caller's
- * `model`. A pin that cannot run falls back to what the caller asked for, then
- * to the parent's model, and `unresolvedPin` names it so the surfaces can say so
- * (#480). A caller's model that cannot run, with no pin above it, is an error:
- * nothing else was asked for. `input` is the string the model came from, and
- * `callerChose` whether the caller asked for it.
+ * `model`. When the model asked for cannot run, `fallback` (see
+ * {@link setFallbackModel}) decides what runs instead, and `unresolved` names
+ * the model asked for so the surfaces can say so (#480). `input` is the string
+ * the model came from, and `callerChose` whether the caller asked for it.
  */
 export function resolveSpawnModel<M>(
   pin: string | undefined,
   caller: string | undefined,
   parent: M | undefined,
   registry: ModelRegistry,
+  fallback: string | undefined = fallbackModel,
 ):
-  | { ok: true; model: M | undefined; input?: string; callerChose: boolean; unresolvedPin?: string }
+  | { ok: true; model: M | undefined; input?: string; callerChose: boolean; unresolved?: string }
   | { ok: false; error: string } {
   const pinned = modelOrInherit(pin);
   const asked = modelOrInherit(caller);
-  let unresolvedPin: string | undefined;
+  const policy = fallback?.trim() || undefined;
+  // The policy words in any case, as `fallbackSubagent` reads "none".
+  const word = policy?.toLowerCase();
+
+  // What runs instead of `failed`, the model asked for, whose resolve error is `error`.
+  const fallBack = (failed: string, error: string, isPin: boolean) => {
+    const toParent = { ok: true as const, model: parent, callerChose: false, unresolved: failed };
+    if (policy === undefined) return isPin ? toParent : { ok: false as const, error };
+    if (word === "parent" || modelOrInherit(policy) === undefined) return toParent;
+    if (word === "caller") return { ok: false as const, error };
+    if (word === "none") {
+      return { ok: false as const, error: `${error}\n\nThe fallbackModel setting is "none", so nothing runs instead.` };
+    }
+    const instead = resolveModel(policy, registry);
+    if (typeof instead === "string") {
+      return {
+        ok: false as const,
+        error: `${error}\n\nThe fallbackModel setting, "${policy}", cannot run either.`,
+      };
+    }
+    return { ok: true as const, model: instead as M, input: policy, callerChose: false, unresolved: failed };
+  };
+
   if (pinned !== undefined) {
     const resolved = resolveModel(pinned, registry);
     if (typeof resolved !== "string") return { ok: true, model: resolved, input: pinned, callerChose: false };
-    unresolvedPin = pinned;
+    // `caller`: as if the agent file had no pin.
+    if (word !== "caller") return fallBack(pinned, resolved, true);
+    if (asked === undefined) return { ok: true, model: parent, callerChose: false, unresolved: pinned };
+    const instead = resolveModel(asked, registry);
+    if (typeof instead === "string") return { ok: false, error: instead };
+    return { ok: true, model: instead, input: asked, callerChose: true, unresolved: pinned };
   }
   if (asked !== undefined) {
     const resolved = resolveModel(asked, registry);
-    if (typeof resolved !== "string") return { ok: true, model: resolved, input: asked, callerChose: true, unresolvedPin };
-    if (unresolvedPin === undefined) return { ok: false, error: resolved };
+    if (typeof resolved !== "string") return { ok: true, model: resolved, input: asked, callerChose: true };
+    return fallBack(asked, resolved, false);
   }
-  return { ok: true, model: parent, callerChose: false, unresolvedPin };
+  return { ok: true, model: parent, callerChose: false };
 }
 
 /**

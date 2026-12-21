@@ -276,13 +276,13 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         worktreeAllowed: isWorktreeIsolationEnabled(),
         defaultRunInBackground: false,
       });
-      // An agent file's pin that cannot run falls back to the caller's model,
-      // then the parent's, and both the calling agent and lifecycle listeners
-      // are told, as the top-level Agent tool tells them (#480).
+      // A model that cannot run falls back as `fallbackModel` says, and both
+      // the calling agent and lifecycle listeners are told, as the top-level
+      // Agent tool tells them (#480).
       const spawnModel = resolveSpawnModel(config?.model, params.model, ctx.model, ctx.modelRegistry);
       if (!spawnModel.ok) return textResult(spawnModel.error, true);
-      const { model, unresolvedPin } = spawnModel;
-      const modelNote = pinFallbackNote(unresolvedPin, model);
+      const { model, unresolved } = spawnModel;
+      const modelNote = pinFallbackNote(unresolved, model);
 
       // Same scopeModels policy as the top-level Agent tool — a nested spawn
       // must not escape the allowlist. A "warn" verdict proceeds silently:
@@ -316,7 +316,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           inheritContext: invocation.inheritContext,
           runInBackground: invocation.runInBackground,
           isolation: invocation.isolation,
-          ...(unresolvedPin !== undefined ? { requestedModel: unresolvedPin } : {}),
+          ...(unresolved !== undefined ? { requestedModel: unresolved } : {}),
         },
         // Nested children are hidden from every reporting surface, so their spend
         // would otherwise be unattributable. Fold it into every ancestor's record:

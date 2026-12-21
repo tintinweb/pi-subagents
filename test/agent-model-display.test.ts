@@ -20,6 +20,7 @@ vi.mock("../src/agent-runner.js", async () => {
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
+import { setFallbackModel } from "../src/model-resolver.js";
 import { setScopeModelsEnabled } from "../src/model-scope.js";
 
 function agentTool() {
@@ -111,6 +112,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setFallbackModel(undefined);
   delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
   process.chdir(originalCwd);
   if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
@@ -296,7 +298,7 @@ describe("Agent tool result — effective model", () => {
     );
   });
 
-  it("falls back to the caller's model, not the parent's, when the pin cannot run (#480)", async () => {
+  it("runs a failed pin on the parent's model, ignoring the caller's, unless fallbackModel is caller (#480)", async () => {
     const registered = [
       { provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" },
       { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6" },
@@ -312,19 +314,66 @@ describe("Agent tool result — effective model", () => {
       getAvailable: () => registered.slice(1),
     };
 
-    const result = await tool.execute(
-      "tc-5c",
-      { prompt: "go", description: "d", subagent_type: "pinned", model: "haiku", run_in_background: true },
-      undefined,
-      undefined,
-      context,
-    );
+    const params = { prompt: "go", description: "d", subagent_type: "pinned", model: "haiku", run_in_background: true };
 
+    // The agent file is authoritative, so the caller's model is ignored even
+    // when the pin cannot run: the parent's model runs, as released.
+    const inherited = await tool.execute("tc-5c", params, undefined, undefined, context);
+    expect(vi.mocked(runAgent).mock.calls.at(-1)?.[3]).toMatchObject({ model: registered[1] });
+    expect(inherited.details.modelName).toBe("opus 4.6 (asked opencode-go/glm-5.3)");
+
+    setFallbackModel("caller");
+    const result = await tool.execute("tc-5d", params, undefined, undefined, context);
     expect(vi.mocked(runAgent).mock.calls.at(-1)?.[3]).toMatchObject({ model: registered[2] });
     expect(result.details.modelName).toBe("haiku 4.5 (asked opencode-go/glm-5.3)");
     expect(result.content[0].text).toContain(
       'Note: model "opencode-go/glm-5.3" is unavailable in this session; running on anthropic/claude-haiku-4-5.',
     );
+  });
+
+  it("runs the fallbackModel setting's model instead of a model that cannot run (#480)", async () => {
+    const registered = [{ provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" }, ...MODELS];
+    pinnedAgent("model: opencode-go/glm-5.3\n");
+    const tool = agentTool();
+    vi.mocked(runAgent).mockImplementation(() => new Promise(() => {}) as never);
+    const context = ctx();
+    context.modelRegistry = {
+      find: (provider: string, id: string) => registered.find(m => m.provider === provider && m.id === id),
+      getAll: () => registered,
+      getAvailable: () => MODELS,
+    };
+    setFallbackModel("haiku");
+
+    const pinned = await tool.execute(
+      "tc-5f",
+      { prompt: "go", description: "d", subagent_type: "pinned", run_in_background: true },
+      undefined,
+      undefined,
+      context,
+    );
+    expect(pinned.details.modelName).toBe("haiku 4.5 (asked opencode-go/glm-5.3)");
+    expect(pinned.content[0].text).toContain('Note: model "opencode-go/glm-5.3" is unavailable in this session; running on anthropic/claude-haiku-4-5.');
+
+    // A caller's model that cannot run takes the same fallback instead of an error.
+    const asked = await tool.execute(
+      "tc-5g",
+      { prompt: "go", description: "d", subagent_type: "general-purpose", model: "nowhere/zzz-9", run_in_background: true },
+      undefined,
+      undefined,
+      context,
+    );
+    expect(asked.details.modelName).toBe("haiku 4.5 (asked nowhere/zzz-9)");
+
+    setFallbackModel("none");
+    const refused = await tool.execute(
+      "tc-5h",
+      { prompt: "go", description: "d", subagent_type: "pinned", run_in_background: true },
+      undefined,
+      undefined,
+      context,
+    );
+    expect(refused.content[0].text).toContain('Model not found: "opencode-go/glm-5.3".');
+    expect(refused.content[0].text).toContain('The fallbackModel setting is "none"');
   });
 
   it("names the failed pin, not a caller's model that also failed (#480)", async () => {
@@ -350,13 +399,14 @@ describe("Agent tool result — effective model", () => {
     expect(result.details.modelName).toBe("opus 4.6 (asked opencode-go/glm-5.3)");
   });
 
-  it("refuses an out-of-scope caller model that a failed pin falls back to", async () => {
+  it("refuses an out-of-scope caller model that a failed pin falls back to under fallbackModel caller", async () => {
     const registered = [{ provider: "opencode-go", id: "glm-5.3", name: "GLM 5.3" }, ...MODELS];
     pinnedAgent("model: opencode-go/glm-5.3\n");
     mkdirSync(join(cwd, ".pi"), { recursive: true });
     writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["anthropic/claude-opus-4-6"] }));
     const tool = agentTool();
     setScopeModelsEnabled(true);
+    setFallbackModel("caller");
     vi.mocked(runAgent).mockClear();
     const context = ctx();
     context.cwd = cwd;

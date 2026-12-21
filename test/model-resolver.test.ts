@@ -6,6 +6,7 @@ import {
   pinFallbackNote,
   resolveModel,
   resolveSpawnModel,
+  unavailablePinLabel,
 } from "../src/model-resolver.js";
 
 // Mock model entries matching typical pi model registry shape
@@ -841,6 +842,73 @@ describe("resolveSpawnModel", () => {
   it("reads a blank pin or caller model as no model", () => {
     expect(resolveSpawnModel(undefined, "", parent, registry)).toEqual({ ok: true, model: parent, callerChose: false });
     expect(resolveSpawnModel(" ", undefined, parent, registry)).toEqual({ ok: true, model: parent, callerChose: false });
+  });
+
+  describe("fallbackModel, when the model asked for cannot run (#480)", () => {
+    const sonnet = { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", provider: "anthropic" };
+    const withSonnet = makeRegistry([haiku, parent, sonnet]);
+    const failedPin = (fallback: string | undefined, caller?: string) =>
+      resolveSpawnModel("nowhere/zzz-9", caller, parent, withSonnet, fallback);
+    const failedCaller = (fallback: string | undefined) =>
+      resolveSpawnModel(undefined, "nowhere/zzz-9", parent, withSonnet, fallback);
+
+    it("unset: a pin runs on the parent's model, ignoring the caller's; a caller's model is an error", () => {
+      expect(failedPin(undefined, "haiku")).toEqual({ ok: true, model: parent, callerChose: false, unresolved: "nowhere/zzz-9" });
+      expect(failedCaller(undefined)).toMatchObject({ ok: false, error: expect.stringContaining('Model not found: "nowhere/zzz-9"') });
+    });
+
+    it("parent: both run on the parent's model", () => {
+      expect(failedPin("parent", "haiku")).toEqual({ ok: true, model: parent, callerChose: false, unresolved: "nowhere/zzz-9" });
+      expect(failedCaller("parent")).toEqual({ ok: true, model: parent, callerChose: false, unresolved: "nowhere/zzz-9" });
+      expect(failedCaller("inherit")).toMatchObject({ ok: true, model: parent });
+    });
+
+    it("caller: a failed pin counts as no pin", () => {
+      expect(failedPin("caller", "haiku")).toEqual({
+        ok: true,
+        model: haiku,
+        input: "haiku",
+        callerChose: true,
+        unresolved: "nowhere/zzz-9",
+      });
+      expect(failedPin("caller")).toEqual({ ok: true, model: parent, callerChose: false, unresolved: "nowhere/zzz-9" });
+      // A caller's model that cannot run is an error, as it is without a pin.
+      expect(failedPin("caller", "elsewhere/yyy-8")).toMatchObject({ ok: false, error: expect.stringContaining('"elsewhere/yyy-8"') });
+      // The plain error, as with no setting: nothing names the setting.
+      expect(failedCaller("caller")).toEqual(failedCaller(undefined));
+    });
+
+    it("none: both are an error that names the setting", () => {
+      for (const r of [failedPin("none", "haiku"), failedCaller("none"), failedCaller(" None ")]) {
+        expect(r).toMatchObject({ ok: false, error: expect.stringContaining('The fallbackModel setting is "none"') });
+      }
+    });
+
+    it("a model: both run it, as the user's choice rather than the caller's", () => {
+      const instead = { ok: true, model: sonnet, input: "sonnet", callerChose: false, unresolved: "nowhere/zzz-9" };
+      expect(failedPin("sonnet", "haiku")).toEqual(instead);
+      expect(failedCaller("sonnet")).toEqual(instead);
+    });
+
+    it("a model that cannot run either: an error that names the setting", () => {
+      expect(failedPin("elsewhere/yyy-8")).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('The fallbackModel setting, "elsewhere/yyy-8", cannot run either.'),
+      });
+    });
+
+    it("marks a pin that cannot run in /agents with what runs instead", () => {
+      expect(unavailablePinLabel(undefined)).toBe("(unavailable, fallback: inherit)");
+      expect(unavailablePinLabel("parent")).toBe("(unavailable, fallback: inherit)");
+      expect(unavailablePinLabel("none")).toBe("(unavailable, no fallback)");
+      expect(unavailablePinLabel("caller")).toBe("(unavailable, fallback: caller)");
+      expect(unavailablePinLabel("anthropic/claude-haiku-4-5")).toBe("(unavailable, fallback: anthropic/claude-haiku-4-5)");
+    });
+
+    it("leaves a model that runs alone", () => {
+      expect(resolveSpawnModel("haiku", "sonnet", parent, withSonnet, "none")).toMatchObject({ ok: true, model: haiku });
+      expect(resolveSpawnModel(undefined, "sonnet", parent, withSonnet, "none")).toMatchObject({ ok: true, model: sonnet });
+    });
   });
 });
 

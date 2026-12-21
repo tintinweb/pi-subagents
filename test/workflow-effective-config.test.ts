@@ -30,6 +30,7 @@ vi.mock("../src/worktree.js", () => ({
 import { AgentManager } from "../src/agent-manager.js";
 import { runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
+import { setFallbackModel } from "../src/model-resolver.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import type { WorkflowSpawnRequest } from "../src/workflow/runtime.js";
 import { ctx } from "./helpers/boot-extension.js";
@@ -196,6 +197,61 @@ describe("the workflow host reports a child's effective configuration", () => {
     await host.spawnAgent(spawnRequest({ agentType: "pinned", onResolved: configCollector(reported) }));
 
     expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "opencode-go/glm-5.3" });
+  });
+
+  it("runs a script's model that cannot run on the parent's under fallbackModel parent, instead of failing (#480)", async () => {
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    childSessionReports({ model: parent });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => (provider === parent.provider && id === parent.id ? parent : undefined)),
+          getAll: vi.fn(() => [parent]),
+          getAvailable: vi.fn(() => [parent]),
+        },
+      }),
+      manager,
+    });
+
+    const failed = await host.spawnAgent(spawnRequest({ model: "nowhere/zzz-9" }));
+    expect(failed).toMatchObject({ ok: false, error: expect.stringContaining('Model not found: "nowhere/zzz-9"') });
+
+    setFallbackModel("parent");
+    try {
+      const reported: { modelId?: string; requestedModel?: string }[] = [];
+      await host.spawnAgent(spawnRequest({ model: "nowhere/zzz-9", onResolved: configCollector(reported) }));
+      expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "nowhere/zzz-9" });
+    } finally {
+      setFallbackModel(undefined);
+    }
+  });
+
+  it("falls back from a script's model that cannot run to the definition's model, not past it, under fallbackModel parent (#480)", async () => {
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "anthropic/claude-haiku-4-5" } as any]]));
+    childSessionReports({ model: haiku });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [parent, haiku].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [parent, haiku]),
+          getAvailable: vi.fn(() => [parent, haiku]),
+        },
+      }),
+      manager,
+    });
+    setFallbackModel("parent");
+    try {
+      await host.spawnAgent(spawnRequest({ agentType: "pinned", model: "nowhere/zzz-9" }));
+      expect(vi.mocked(runAgent).mock.calls.at(-1)?.[3]).toMatchObject({ model: haiku });
+    } finally {
+      setFallbackModel(undefined);
+    }
   });
 
   it("reads a script's model inherit as no model, so the agent file's pin runs", async () => {

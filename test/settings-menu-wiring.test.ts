@@ -29,6 +29,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 import { getSessionLayout, setSessionLayout } from "../src/agent-runner.js";
 import { getCacheRetention, setCacheRetention } from "../src/cache-retention.js";
 import subagentsExtension from "../src/index.js";
+import { getFallbackModel, setFallbackModel } from "../src/model-resolver.js";
 import { loadSettings } from "../src/settings.js";
 
 let cwd: string;
@@ -335,6 +336,41 @@ describe("/agents → Settings writes only the changed setting", () => {
     );
   });
 
+  it("Fallback model cycles from default to parent, saves it, and applies it", async () => {
+    const agents = boot();
+    const { ctx, notify } = drivePage([..."fallback model", DOWN, ENTER]);
+
+    await agents(ctx);
+
+    expect(readJson(globalFile())).toEqual({ fallbackModel: "parent" });
+    expect(getFallbackModel()).toBe("parent");
+    expect(notify).toHaveBeenCalledWith(
+      "A model that can't run now falls back to the parent's model (saved to global settings)",
+      "info",
+    );
+    setFallbackModel(undefined);
+  });
+
+  it("Fallback model offers scoped models that name one model, not a glob", async () => {
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".pi", "settings.json"),
+      JSON.stringify({ enabledModels: ["anthropic/*", "anthropic/claude-haiku-4-5"] }),
+    );
+    const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Claude Haiku 4.5" };
+    const registry = { find: () => haiku, getAll: () => [haiku], getAvailable: () => [haiku] };
+    const agents = boot();
+    // default → parent → caller → none → the scoped model; one more wraps to default.
+    const four = drivePage([..."fallback model", DOWN, ENTER, ENTER, ENTER, ENTER]);
+    await agents({ ...four.ctx, modelRegistry: registry });
+    expect(getFallbackModel()).toBe("anthropic/claude-haiku-4-5");
+
+    setFallbackModel(undefined);
+    const five = drivePage([..."fallback model", DOWN, ENTER, ENTER, ENTER, ENTER, ENTER]);
+    await agents({ ...five.ctx, modelRegistry: registry });
+    expect(getFallbackModel()).toBeUndefined();
+  });
+
   it("Up from the filter wraps to the last row, and Enter acts on that row", async () => {
     const agents = boot();
     // The last row is Report usage to session, which cycles off → on.
@@ -441,7 +477,7 @@ describe("/agents → Settings writes only the changed setting", () => {
     // Package agents is on by default because no gate is set at all.
     writeJson(globalFile(), { packageAgents: false });
     const agents = boot();
-    const { ctx, page } = drivePage([...toRow(22), DEL]);
+    const { ctx, page } = drivePage([...toRow(23), DEL]);
 
     await agents(ctx);
 
@@ -736,6 +772,6 @@ describe("/agents → Settings filter and height", () => {
     expect(page.lines.length).toBeLessThanOrEqual(24);
     expect(page.lines[0]).toContain("Subagent Settings");
     expect(page.screen).toMatch(/^> Report usage to session +off\b/m);
-    expect(page.screen).toContain("(32/32)");
+    expect(page.screen).toContain("(33/33)");
   });
 });

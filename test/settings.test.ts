@@ -552,6 +552,17 @@ describe("settings persistence", () => {
       expect(loadSettings(projectDir)).toEqual({});
     });
 
+    it("keeps fallbackModel as a trimmed string, reads `false` as none, drops the rest", () => {
+      writeProject({ fallbackModel: "  anthropic/claude-haiku-4-5  " });
+      expect(loadSettings(projectDir)).toEqual({ fallbackModel: "anthropic/claude-haiku-4-5" });
+      writeProject({ fallbackModel: false });
+      expect(loadSettings(projectDir)).toEqual({ fallbackModel: "none" });
+      for (const junk of [["none"], null, 42, true, {}, "   "]) {
+        writeProject({ fallbackModel: junk });
+        expect(loadSettings(projectDir)).toEqual({});
+      }
+    });
+
     it("drops invalid defaultJoinMode values", () => {
       writeProject({ defaultJoinMode: "invalid" });
       expect(loadSettings(projectDir)).toEqual({});
@@ -767,6 +778,7 @@ describe("settings persistence", () => {
         setWorktreeIsolation: vi.fn(),
         setMaxSubagentDepth: vi.fn(),
         setFallbackSubagent: vi.fn(),
+        setFallbackModel: vi.fn(),
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
@@ -853,6 +865,11 @@ describe("settings persistence", () => {
       // whole suite green while `subagents.json` silently stops working.
       applySettings({ fallbackSubagent: "none" }, appliers);
       expect(appliers.setFallbackSubagent).toHaveBeenCalledWith("none");
+    });
+
+    it("applies fallbackModel through to the resolver", () => {
+      applySettings({ fallbackModel: "parent" }, appliers);
+      expect(appliers.setFallbackModel).toHaveBeenCalledWith("parent");
     });
 
     it("applies only the fields that are present", () => {
@@ -1069,6 +1086,7 @@ describe("settings persistence", () => {
         setWorktreeIsolation: vi.fn(),
         setMaxSubagentDepth: vi.fn(),
         setFallbackSubagent: vi.fn(),
+        setFallbackModel: vi.fn(),
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),

@@ -28,11 +28,12 @@ import { inChildSessionContext } from "./child-context.js";
 import { CompletionOutbox, NOTIFICATION_HOLD_MS } from "./completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
+import { readEnabledModels, resolveEnabledModels } from "./enabled-models.js";
 import { GroupJoinManager } from "./group-join.js";
 import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from "./invocation-config.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
-import { describeModel, type ModelRegistry, pinFallbackNote, resolveModel, resolveSpawnModel } from "./model-resolver.js";
+import { describeModel, FALLBACK_MODEL_POLICIES, getFallbackModel, type ModelRegistry, pinFallbackNote, resolveModel, resolveSpawnModel, setFallbackModel, unavailablePinLabel } from "./model-resolver.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
@@ -1828,6 +1829,7 @@ export default function (pi: ExtensionAPI) {
     setWorkflowsEnabled: setWorkflowsEnabled,
     setMaxSubagentDepth: setMaxSubagentDepth,
     setFallbackSubagent: setFallbackSubagent,
+    setFallbackModel,
     setReportUsage,
     setShowCost,
     setShowModel,
@@ -2277,15 +2279,16 @@ Terse command-style prompts produce shallow, generic work.
       // A reopen resolves none: runAgent leaves the model and thinking level to
       // the reopened session, which restores the ones the agent ran with. The
       // agent file and the parent would both override them (#462).
-      // An agent file's pin that cannot run falls back to the caller's model,
-      // then the parent's, and the card says so ("opus 4.6 (asked glm-5.3)")
-      // instead of showing that model as though it had been chosen (#480).
+      // A model that cannot run falls back as `fallbackModel` says (by default
+      // a pin to the parent's model, a caller's model to an error), and the card
+      // says so ("opus 4.6 (asked glm-5.3)") instead of showing that model as
+      // though it had been chosen (#480).
       const spawnModel = reopenOptions
-        ? { ok: true as const, model: undefined, input: undefined, callerChose: false, unresolvedPin: undefined }
+        ? { ok: true as const, model: undefined, input: undefined, callerChose: false, unresolved: undefined }
         : resolveSpawnModel(customConfig?.model, params.model, ctx.model, ctx.modelRegistry);
       if (!spawnModel.ok) return textResult(spawnModel.error);
-      const { model, unresolvedPin } = spawnModel;
-      const modelNote = pinFallbackNote(unresolvedPin, model);
+      const { model, unresolved } = spawnModel;
+      const modelNote = pinFallbackNote(unresolved, model);
 
       // Scope validation: the effective resolved model is checked against the
       // user's enabledModels list. Policy (hard error vs warn-and-proceed) lives
@@ -2351,7 +2354,7 @@ Terse command-style prompts produce shallow, generic work.
         // Only set where the agent file outranked the caller, so the surfaces can
         // disclose a parameter that was accepted but could not take effect (#182).
         requestedThinking: resolvedConfig.overridden?.thinking,
-        requestedModel: unresolvedPin ?? askedModel,
+        requestedModel: unresolved ?? askedModel,
         // Explicit value only — the default fallback would just add noise.
         // Normalize so `0` (unlimited) doesn't surface as a misleading "max turns: 0".
         maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
@@ -3604,9 +3607,9 @@ Terse command-style prompts produce shallow, generic work.
     const label = getModelLabelFromConfig(cfg.model);
     if (!registry) return label;
     const resolved = resolveModel(cfg.model, registry);
-    // Configured but unresolvable: the agent falls back to the caller's model
-    // or the parent's, so flag it (and the fallback) rather than hiding the config.
-    if (typeof resolved === "string") return `${label} (unavailable, fallback: inherit)`;
+    // Configured but unresolvable: the agent falls back as `fallbackModel`
+    // says, so flag it rather than hiding the config.
+    if (typeof resolved === "string") return `${label} ${unavailablePinLabel(getFallbackModel())}`;
     // Surface what it actually resolved to when that differs from the config —
     // e.g. a provider fallback or a looser version pin. Cosmetic separator/date
     // differences are normalized away so an effectively-identical match stays quiet.
@@ -3696,6 +3699,8 @@ Terse command-style prompts produce shallow, generic work.
       // explicit configuration — which then fails loudly if general-purpose later
       // goes away. undefined is dropped by JSON.stringify.
       fallbackSubagent: getFallbackSubagent(),
+      // Unset is the released behavior; undefined is dropped, as above.
+      fallbackModel: getFallbackModel(),
       reportUsage: isReportUsageEnabled(),
       showCost: isShowCostEnabled(),
       showModel: isShowModelEnabled(),
@@ -3777,6 +3782,7 @@ Terse command-style prompts produce shallow, generic work.
   function resetSetting(key: keyof SubagentsSettings, value: unknown) {
     if (value !== undefined) applySettings({ [key]: value } as SubagentsSettings, settingsAppliers);
     else if (key === "fallbackSubagent") setFallbackSubagent(undefined);
+    else if (key === "fallbackModel") setFallbackModel(undefined);
     else if (key === "packageAgents") setPackageAgentsGate(undefined);
     else if (key === "packageWorkflows") setPackageWorkflowsGate(undefined);
     else if (key === "workflowsEnabled") {
@@ -3809,6 +3815,14 @@ Terse command-style prompts produce shallow, generic work.
       // persist a fallback that would hard-error on every dispatch.
       const fallbackValue = getFallbackSubagent() ?? "general-purpose";
       const fallbackValues = [...new Set([...getAvailableTypes(), NO_FALLBACK])];
+      // The policies, then your scoped models (/scoped-models) that can run,
+      // and the value in effect: pi's whole catalog is too long to cycle
+      // through, and any model can still be set in subagents.json. Read as
+      // scopeModels reads them, so a glob or a `:level` entry, which names no
+      // single model, is not offered.
+      const fallbackModelValue = getFallbackModel() ?? "default";
+      const scopedModels = resolveEnabledModels(readEnabledModels(ctx.cwd), ctx.modelRegistry, ctx.cwd) ?? [];
+      const fallbackModelValues = [...new Set(["default", ...FALLBACK_MODEL_POLICIES, ...scopedModels, fallbackModelValue])];
 
       // Ordered by category, with no header rows (every row stays a setting the
       // filter can match): limits, dispatch, features, agent files, display.
@@ -3883,6 +3897,14 @@ Terse command-style prompts produce shallow, generic work.
           description: `Agent used when subagent_type is unknown, disabled, or ambiguous; "${NO_FALLBACK}" rejects the call instead (strict dispatch)`,
           currentValue: fallbackValue,
           values: fallbackValues,
+        },
+        {
+          id: "fallbackModel",
+          label: "Fallback model",
+          description:
+            "When the model asked for can't run: default = a model: pin runs on the parent's model and an Agent call's model is an error; parent = the parent's model; caller = ignore the failed pin; none = an error; or a model to run instead",
+          currentValue: fallbackModelValue,
+          values: fallbackModelValues,
         },
         {
           id: "disableDefaultAgents",
@@ -4188,6 +4210,21 @@ Terse command-style prompts produce shallow, generic work.
       } else if (id === "agentToolExposure") {
         settingsAppliers.setAgentToolExposure(value === "off" ? "off" : "on");
         notifyApplied(ctx, target, agentToolExposure === "off" ? AGENT_TOOL_OFF_MESSAGE : AGENT_TOOL_ON_MESSAGE);
+      } else if (id === "fallbackModel") {
+        setFallbackModel(value === "default" ? undefined : value);
+        notifyApplied(
+          ctx,
+          target,
+          value === "default"
+            ? "A model that can't run falls back as released: a pin to the parent's model, a caller's model to an error"
+            : value === "none"
+              ? "A model that can't run is now an error"
+              : value === "parent"
+                ? "A model that can't run now falls back to the parent's model"
+                : value === "caller"
+                  ? "An agent file's model that can't run is now ignored, so the caller's model runs"
+                  : `A model that can't run now falls back to ${value}`,
+        );
       } else if (id === "fallbackSubagent") {
         setFallbackSubagent(value);
         notifyApplied(

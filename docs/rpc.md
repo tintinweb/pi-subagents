@@ -41,7 +41,7 @@ flowchart LR
 |---|---|---|
 | `description` | string | What the agent is doing. Shown in the widget, FleetView and the completion notification |
 | `name` | string | A memorable second handle (`@auth-audit`). Slugged, never validated — anything unusable degrades rather than failing the spawn |
-| `model` | `Model` **or** `"provider/modelId"` | Strings are resolved at the RPC boundary against `ctx.modelRegistry`. `null` and `"inherit"` mean inherit, not override. A registered model id resolves only to that model, else `Model not found`; a name like `"sonnet"` is matched fuzzily — see [Model Scope](../README.md#model-scope) |
+| `model` | `Model` **or** `"provider/modelId"` | Strings are resolved at the RPC boundary against `ctx.modelRegistry`. `null` and `"inherit"` mean inherit, not override. A registered model id resolves only to that model, else `Model not found` (or the fallback the user's [`fallbackModel`](../README.md#persistent-settings) setting names, recorded as `requestedModel`); a name like `"sonnet"` is matched fuzzily — see [Model Scope](../README.md#model-scope) |
 | `maxTurns` | number | Turn ceiling for the run |
 | `isolated` | boolean | Strips extensions, skills and nested tools. Applies only when the agent file leaves `isolated:` unset — frontmatter is authoritative. **Not** a git worktree — see the trap table below |
 | `inheritContext` | boolean | Fork the parent conversation into the child. Only this option decides — an agent file's `inherit_context:` does not apply to RPC spawns |
@@ -100,7 +100,7 @@ Every failure reaches the caller as `{ success: false, error }`, where `error` i
 |---|---|
 | `No active session` | spawn handler, `src/cross-extension-rpc.ts` — called before the first bound `session_start`, or in a session that excludes pi-subagents |
 | `Model override "<label>" provided but ctx.modelRegistry is unavailable` | spawn handler, `src/cross-extension-rpc.ts` |
-| `Model not found: "<input>".` + reason + available models | `resolveModel`, `src/model-resolver.ts`. The reason names a pin that is registered but not runnable in this session (no provider with auth serves it, or auth was added after the session started), and/or the lookalike model it refused to substitute, or the nearest model to a name that matched none |
+| `Model not found: "<input>".` + reason + available models | `resolveModel`, `src/model-resolver.ts`. The reason names a pin that is registered but not runnable in this session (no provider with auth serves it, or auth was added after the session started), and/or the lookalike model it refused to substitute, or the nearest model to a name that matched none. A last sentence names the `fallbackModel` setting when it is `none` or its model cannot run either |
 | `Model not in scope: "<input>".` + allowed models | `checkModelScope`, `src/model-scope.ts` — only with `scopeModels` on, and checked against the *resolved* model |
 | `Unknown or disabled agent type: "<raw>". Available: <list>.` | `resolveSpawnTypeIn`, `src/agent-types.ts` — only under `fallbackSubagent: none` |
 | `No agent type given. Available: <list>.` | `resolveSpawnTypeIn` — same condition |

@@ -38,7 +38,7 @@ import type { AgentManager } from "../agent-manager.js";
 import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
-import { modelOrInherit, resolveSpawnModel } from "../model-resolver.js";
+import { modelOrInherit, resolveModel, resolveSpawnModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
 import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
@@ -294,19 +294,24 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
 
       // Unlike the Agent tool, the script's model outranks the agent
       // definition's, so the definition's is a pin only when the script named
-      // none. A model the script named and we cannot resolve is an error; the
-      // definition's falls back to the parent's, and the card shows it beside
-      // that model (#480), because the script never asked for it.
+      // none. A model that cannot run falls back as `fallbackModel` says (by
+      // default the script's is an error and the definition's falls back to the
+      // parent's), and the card shows it beside the model that ran (#480).
       const config = getAgentConfig(dispatch.type);
       const scriptModel = modelOrInherit(request.model);
+      // Below a script's model sits what runs when the script names none: the
+      // definition's, else the parent's. A script's model that cannot run falls
+      // back to that under `fallbackModel: "parent"`, not past the definition.
+      const definitionModel =
+        scriptModel !== undefined && config?.model !== undefined ? resolveModel(config.model, ctx.modelRegistry) : undefined;
       const spawnModel = resolveSpawnModel(
         scriptModel === undefined ? config?.model : undefined,
         scriptModel,
-        ctx.model,
+        definitionModel !== undefined && typeof definitionModel !== "string" ? definitionModel : ctx.model,
         ctx.modelRegistry,
       );
       if (!spawnModel.ok) return { ok: false, error: spawnModel.error };
-      const { model, unresolvedPin } = spawnModel;
+      const { model, unresolved } = spawnModel;
 
       // Same scopeModels policy as the Agent tool and the nested delegation
       // tools: a script's `agent({ model })` is a runtime LLM choice, and the
@@ -424,7 +429,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
             // disclose is a definition's pin that could not run.
             invocation: {
               ...(request.effort !== undefined ? { thinking: request.effort as ThinkingLevel } : {}),
-              ...(unresolvedPin !== undefined ? { requestedModel: unresolvedPin } : {}),
+              ...(unresolved !== undefined ? { requestedModel: unresolved } : {}),
             },
             // Fires once the child's session exists, which is where the model
             // and the clamped thinking level first become knowable.
