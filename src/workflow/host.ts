@@ -38,7 +38,7 @@ import type { AgentManager } from "../agent-manager.js";
 import { reopenTarget, worktreeLost } from "../agent-record-entry.js";
 import type { ToolActivity } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
-import { resolveModel } from "../model-resolver.js";
+import { modelOrInherit, resolveSpawnModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
 import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
@@ -292,40 +292,35 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       const dispatch = resolveSpawnType(request.agentType);
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 
-      // Same precedence as the Agent tool: the caller's model wins, the agent
-      // definition's is next, and the parent's is the floor. A model the script
-      // named and we cannot resolve is an error; one the definition named falls
-      // back to the parent silently, because the script never asked for it.
-      let model = ctx.model;
+      // Unlike the Agent tool, the script's model outranks the agent
+      // definition's, so the definition's is a pin only when the script named
+      // none. A model the script named and we cannot resolve is an error; the
+      // definition's falls back to the parent's, and the card shows it beside
+      // that model (#480), because the script never asked for it.
       const config = getAgentConfig(dispatch.type);
-      const modelInput = request.model ?? config?.model;
-      // The definition's pin, when it cannot run: the card shows it beside the
-      // parent's model the child fell back to (#480).
-      let unresolvedPin: string | undefined;
-      if (modelInput !== undefined) {
-        const resolved = resolveModel(modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          if (request.model !== undefined) return { ok: false, error: resolved };
-          unresolvedPin = modelInput;
-        } else {
-          model = resolved;
-        }
-      }
+      const scriptModel = modelOrInherit(request.model);
+      const spawnModel = resolveSpawnModel(
+        scriptModel === undefined ? config?.model : undefined,
+        scriptModel,
+        ctx.model,
+        ctx.modelRegistry,
+      );
+      if (!spawnModel.ok) return { ok: false, error: spawnModel.error };
+      const { model, unresolvedPin } = spawnModel;
 
       // Same scopeModels policy as the Agent tool and the nested delegation
       // tools: a script's `agent({ model })` is a runtime LLM choice, and the
       // script is written by the model, so it must not reach a model the user's
-      // enabledModels list excludes. `callerSupplied` keys off `request.model`
-      // and NOT `modelInput` — the latter has already absorbed the agent file's
-      // own `model:`, which is user-authored config and so earns the
+      // enabledModels list excludes. `callerSupplied` is false for the agent
+      // file's own `model:`, which is user-authored config and so earns the
       // warn-and-proceed branch rather than a refusal.
       const scopeVerdict = checkModelScope({
         model,
         cwd: ctx.cwd,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: request.model !== undefined,
+        callerSupplied: spawnModel.callerChose,
         agentLabel: config?.displayName ?? dispatch.type,
-        modelInput,
+        modelInput: spawnModel.input,
       });
       // This agent's failure, not the run's — the same shape a bad agent type
       // takes above. The script sees `null` and its siblings carry on, which is

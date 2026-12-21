@@ -786,6 +786,22 @@ describe("cross-extension RPC", () => {
       );
     });
 
+    it("treats a model of inherit as no override at all", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:spawn:reply:req-m6", reply);
+      events.emit("subagents:rpc:spawn", {
+        requestId: "req-m6", type: "general-purpose", prompt: "x",
+        options: { model: "Inherit" },
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: true, data: { id: "agent-42" } });
+      expect(manager.spawn).toHaveBeenCalledWith(
+        deps.pi, ctx, "general-purpose", "x", { model: undefined },
+      );
+    });
+
     it("errors when ctx has no modelRegistry but a string model is given", async () => {
       ctx = { session: true }; // no modelRegistry
       registerRpcHandlers(deps);

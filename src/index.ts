@@ -32,7 +32,7 @@ import { GroupJoinManager } from "./group-join.js";
 import { isolationParam, resolveAgentInvocationConfig, resolveJoinMode } from "./invocation-config.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
-import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
+import { describeModel, type ModelRegistry, pinFallbackNote, resolveModel, resolveSpawnModel } from "./model-resolver.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
@@ -634,6 +634,8 @@ export default function (pi: ExtensionAPI) {
       // clamped it to the model, or an agent file outranked it), so a ledger
       // can show `low (asked minimal)` instead of silently relabelling.
       ...(invocation?.requestedThinking !== undefined ? { requestedThinking: invocation.requestedThinking } : {}),
+      // Likewise the model: set only when the one asked for is not running.
+      ...(invocation?.requestedModel !== undefined ? { requestedModel: invocation.requestedModel } : {}),
       depth: record.depth ?? 1,
       ...(record.parentAgentId !== undefined ? { parentAgentId: record.parentAgentId } : {}),
       ...(record.workflowId !== undefined ? { workflowId: record.workflowId } : {}),
@@ -2275,20 +2277,15 @@ Terse command-style prompts produce shallow, generic work.
       // A reopen resolves none: runAgent leaves the model and thinking level to
       // the reopened session, which restores the ones the agent ran with. The
       // agent file and the parent would both override them (#462).
-      let model = reopenOptions ? undefined : ctx.model;
-      // An agent file's pin that cannot run: the agent falls back to the parent's
-      // model, and the card says so ("opus 4.6 (asked glm-5.3)") instead of
-      // showing the parent's model as though it had been chosen (#480).
-      let unresolvedPin: string | undefined;
-      if (resolvedConfig.modelInput && !reopenOptions) {
-        const resolved = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          if (resolvedConfig.modelFromParams) return textResult(resolved);
-          unresolvedPin = resolvedConfig.modelInput;
-        } else {
-          model = resolved;
-        }
-      }
+      // An agent file's pin that cannot run falls back to the caller's model,
+      // then the parent's, and the card says so ("opus 4.6 (asked glm-5.3)")
+      // instead of showing that model as though it had been chosen (#480).
+      const spawnModel = reopenOptions
+        ? { ok: true as const, model: undefined, input: undefined, callerChose: false, unresolvedPin: undefined }
+        : resolveSpawnModel(customConfig?.model, params.model, ctx.model, ctx.modelRegistry);
+      if (!spawnModel.ok) return textResult(spawnModel.error);
+      const { model, unresolvedPin } = spawnModel;
+      const modelNote = pinFallbackNote(unresolvedPin, model);
 
       // Scope validation: the effective resolved model is checked against the
       // user's enabledModels list. Policy (hard error vs warn-and-proceed) lives
@@ -2297,9 +2294,9 @@ Terse command-style prompts produce shallow, generic work.
         model,
         cwd: ctx.cwd,
         modelRegistry: ctx.modelRegistry,
-        callerSupplied: resolvedConfig.modelFromParams,
+        callerSupplied: spawnModel.callerChose,
         agentLabel: customConfig?.displayName ?? subagentType,
-        modelInput: resolvedConfig.modelInput,
+        modelInput: spawnModel.input,
       });
       if (scopeVerdict.kind === "error") return textResult(scopeVerdict.message);
       if (scopeVerdict.kind === "warn") ctx.ui.notify(scopeVerdict.message, "warning");
@@ -2354,7 +2351,7 @@ Terse command-style prompts produce shallow, generic work.
         // Only set where the agent file outranked the caller, so the surfaces can
         // disclose a parameter that was accepted but could not take effect (#182).
         requestedThinking: resolvedConfig.overridden?.thinking,
-        requestedModel: askedModel ?? unresolvedPin,
+        requestedModel: unresolvedPin ?? askedModel,
         // Explicit value only — the default fallback would just add noise.
         // Normalize so `0` (unlimited) doesn't surface as a misleading "max turns: 0".
         maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
@@ -2547,7 +2544,7 @@ Terse command-style prompts produce shallow, generic work.
       const backgroundResult = (id: string, record: AgentRecord | undefined) => {
         const isQueued = record?.status === "queued";
         return textResult(
-          `${fallbackNote}Agent ${isQueued ? "queued" : reopenOptions ? "resumed from its saved session" : "started"} in background.\n` +
+          `${fallbackNote}${modelNote}Agent ${isQueued ? "queued" : reopenOptions ? "resumed from its saved session" : "started"} in background.\n` +
           `Agent ID: ${id}\n` +
           `Type: ${displayName}\n` +
           `Description: ${params.description}\n` +
@@ -2791,7 +2788,7 @@ Terse command-style prompts produce shallow, generic work.
 
       if (record.status === "error") {
         // Error headline + any partial output the run produced before failing.
-        return textResult(`${fallbackNote}Agent failed: ${record.error}${partialOutputSuffix(record)}`, details);
+        return textResult(`${fallbackNote}${modelNote}Agent failed: ${record.error}${partialOutputSuffix(record)}`, details);
       }
 
       const durationMs = (record.completedAt ?? Date.now()) - record.startedAt;
@@ -2802,7 +2799,7 @@ Terse command-style prompts produce shallow, generic work.
         if (costText) statsParts.push(costText);
       }
       return textResult(
-        `${fallbackNote}Agent completed in ${formatMs(durationMs)} (${statsParts.join(", ")})${getForegroundOutcomeNote(record.status)}.\n\n` +
+        `${fallbackNote}${modelNote}Agent completed in ${formatMs(durationMs)} (${statsParts.join(", ")})${getForegroundOutcomeNote(record.status)}.\n\n` +
         (record.result?.trim() || "No output."),
         details,
       );
@@ -3607,8 +3604,8 @@ Terse command-style prompts produce shallow, generic work.
     const label = getModelLabelFromConfig(cfg.model);
     if (!registry) return label;
     const resolved = resolveModel(cfg.model, registry);
-    // Configured but unresolvable: the runtime silently falls back to the parent
-    // model, so flag it (and the fallback) rather than hiding the config.
+    // Configured but unresolvable: the agent falls back to the caller's model
+    // or the parent's, so flag it (and the fallback) rather than hiding the config.
     if (typeof resolved === "string") return `${label} (unavailable, fallback: inherit)`;
     // Surface what it actually resolved to when that differs from the config —
     // e.g. a provider fallback or a looser version pin. Cosmetic separator/date

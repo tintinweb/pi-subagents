@@ -198,6 +198,30 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(reported[0]).toMatchObject({ modelId: "anthropic/claude-opus-4-6", requestedModel: "opencode-go/glm-5.3" });
   });
 
+  it("reads a script's model inherit as no model, so the agent file's pin runs", async () => {
+    const haiku = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku 4.5" };
+    const parent = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus 4.6" };
+    registerAgents(new Map([["pinned", { name: "pinned", model: "anthropic/claude-haiku-4-5" } as any]]));
+    childSessionReports({ model: haiku });
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({
+        model: parent,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => [haiku, parent].find(m => m.provider === provider && m.id === id)),
+          getAll: vi.fn(() => [haiku, parent]),
+          getAvailable: vi.fn(() => [haiku, parent]),
+        },
+      }),
+      manager,
+    });
+
+    const result = await host.spawnAgent(spawnRequest({ agentType: "pinned", model: "inherit" }));
+
+    expect(result).not.toMatchObject({ ok: false });
+    expect(vi.mocked(runAgent).mock.calls[0]?.[3]).toMatchObject({ model: haiku });
+  });
+
   it("says nothing about a level that was honoured", async () => {
     childSessionReports({ model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "low" });
     const host = createWorkflowHost({ pi, ctx: ctx({}), manager });

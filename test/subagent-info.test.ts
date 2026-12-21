@@ -36,6 +36,14 @@ describe("toSubagentInfo", () => {
       structuredJson: '{"verdict":"FAIL"}',
       sessionFile: "/sessions/a1.jsonl",
       stopReason: "session_end",
+      // `modelId` and `requestedModel` are public; the rest of `invocation` is not.
+      invocation: {
+        modelId: "anthropic/claude-opus-4-6",
+        modelName: "opus 4.6",
+        requestedModel: "opencode-go/glm-5.3",
+        thinking: "high",
+        isolated: true,
+      },
       lifetimeUsage: { input: 100, output: 50, cacheWrite: 10, cacheRead: 900, cost: 0.01 },
       ownUsage: { input: 40, output: 20, cacheWrite: 0, cacheRead: 300, cost: 0.004 },
       // Internal fields that must never reach a listener.
@@ -45,11 +53,13 @@ describe("toSubagentInfo", () => {
     }));
 
     expect(Object.keys(info).sort()).toEqual([
-      "completedAt", "depth", "description", "durationMs", "error", "id", "ownUsage", "parentAgentId",
-      "result", "sessionFile", "startedAt", "status", "stopReason", "structuredJson", "tokens", "toolUses",
-      "type", "usage", "workflowId",
+      "completedAt", "depth", "description", "durationMs", "error", "id", "model", "ownUsage", "parentAgentId",
+      "requestedModel", "result", "sessionFile", "startedAt", "status", "stopReason", "structuredJson", "tokens",
+      "toolUses", "type", "usage", "workflowId",
     ]);
     expect(info).toMatchObject({
+      model: "anthropic/claude-opus-4-6",
+      requestedModel: "opencode-go/glm-5.3",
       depth: 2,
       parentAgentId: "p1",
       workflowId: "w1",

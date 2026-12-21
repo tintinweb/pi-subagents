@@ -96,7 +96,8 @@ export interface SubagentsSettings {
    * scopeModels guards against runtime LLM choices, not user-level config.
    * Out-of-scope handling reflects this:
    *   - Caller-supplied via `Agent({ model: "..." })` (only when frontmatter
-   *     has no `model:`, since frontmatter is authoritative): hard error
+   *     has no `model:` or its `model:` cannot resolve, since frontmatter is
+   *     authoritative): hard error
    *     returned to the orchestrator, listing the allowed models. The LLM
    *     made an explicit out-of-scope choice and gets explicit feedback.
    *   - Frontmatter-pinned: warning toast + the pinned model runs. The

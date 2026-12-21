@@ -15,7 +15,7 @@
  */
 
 import { isTopLevelAgent } from "./agent-manager.js";
-import { type ModelRegistry, resolveModel } from "./model-resolver.js";
+import { type ModelRegistry, modelOrInherit, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
 import { type SubagentInfo, toSubagentInfo } from "./subagent-info.js";
 import type { AgentRecord } from "./types.js";
@@ -197,6 +197,11 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
       // agent's auth lookup doesn't crash with "No API key found for
       // undefined".
       let normalizedOptions = options ?? {};
+      // "inherit" or a blank means the parent's model, as in an agent file, so it is no
+      // override: the runner reads `options.model ?? default`.
+      if (typeof normalizedOptions.model === "string" && modelOrInherit(normalizedOptions.model) === undefined) {
+        normalizedOptions = { ...normalizedOptions, model: undefined };
+      }
       // `!= null` on purpose: a JSON-forwarding caller can serialize an unset
       // field as null, and the runner reads `options.model ?? default`, so null
       // means "inherit" — not an override to resolve or scope-check.
