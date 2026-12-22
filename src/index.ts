@@ -37,6 +37,7 @@ import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
+import { conversationSource } from "./saved-conversation.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import {
@@ -1181,21 +1182,20 @@ export default function (pi: ExtensionAPI) {
         );
         return { action: "handled" };
       }
-      // A live record with no session never got far enough to continue, so it
-      // falls through to the start-fresh path below, like Claude's
-      // `no_transcript`.
+      // A released record still owns its handle. Only a run that never
+      // established a session should fall through to the start-fresh path.
     }
 
     // Evicted, but its conversation is still on disk: reopen it. This is an
     // ordinary spawn carrying a session file, so the new record picks up the
     // widget, fleet row, transcript and completion notification unchanged —
     // and `reclaim` hands it back the names the tombstone was holding.
-    if (resolved?.kind === "tombstone") {
-      const entry = resolved.entry;
+    const entry = resolved?.kind === "tombstone" ? resolved.entry : resolved?.record.released ? resolved.record : undefined;
+    if (entry?.sessionFile && entry.handle) {
       const target = `@${entry.alias ?? entry.handle}`;
 
       reloadCustomAgents();
-      const reopen = reopenTarget(entry.type, entry.sessionFile, entry.worktreeLost);
+      const reopen = reopenTarget(entry.type, entry.sessionFile, resolved?.kind === "tombstone" && resolved.entry.worktreeLost);
       if (!reopen.ok) {
         // A session that is gone can only ever fail, so its row goes with it;
         // an unavailable agent stays, since re-enabling it makes the handle
@@ -1818,6 +1818,7 @@ export default function (pi: ExtensionAPI) {
     setFleetView: setFleetViewEnabled,
     setAgentMentions: setAgentMentionMode,
     setRememberAgents,
+    setReleaseSessionOnComplete: enabled => { manager.releaseSessionOnComplete = enabled; },
     setSessionLayout,
     setCacheRetention,
     setWidgetMode: setWidgetMode,
@@ -2212,10 +2213,12 @@ Terse command-style prompts produce shallow, generic work.
       // agent type's current prompt and tools, on the model and thinking level
       // its own session recorded (#462) — see the model resolution below.
       // `schedule` is left to its own branch, which refuses the combination.
-      const saved = callParams.resume !== undefined && !callParams.schedule
-        && manager.getRecord(callParams.resume) === undefined
-        ? findAgentRecordEntry(ctx, callParams.resume)
-        : undefined;
+      let saved: AgentRecordEntryData | undefined;
+      if (callParams.resume !== undefined && !callParams.schedule) {
+        const existing = manager.getRecord(callParams.resume);
+        if (existing?.released && isTopLevelAgent(existing)) saved = agentRecordEntryData(existing);
+        else if (!existing) saved = findAgentRecordEntry(ctx, callParams.resume);
+      }
       let reopenOptions: { resumeSessionFile: string; reclaim: { id: string; handle?: string; alias?: string } } | undefined;
       if (saved !== undefined) {
         const reopen = reopenTarget(saved.type, saved.sessionFile, saved.worktreeLost);
@@ -2513,6 +2516,11 @@ Terse command-style prompts produce shallow, generic work.
             maxTurns: resumeMaxTurns,
             onTurnEnd: resumeCallbacks.onTurnEnd,
             onToolActivity: resumeCallbacks.onToolActivity,
+            onStarted: () => {
+              if (existing.session && existing.outputFile) {
+                existing.outputCleanup = streamToOutputFile(existing.session, existing.outputFile, existing.id, ctx.cwd, existing.session.messages.length);
+              }
+            },
           });
         } finally {
           agentActivity.delete(existing.id);
@@ -3520,8 +3528,9 @@ Terse command-style prompts produce shallow, generic work.
       }
 
       // Verbose: include full conversation
-      if (params.verbose && record.session) {
-        const conversation = getAgentConversation(record.session);
+      const source = params.verbose ? conversationSource(record) : undefined;
+      if (source) {
+        const conversation = getAgentConversation(source);
         if (conversation) {
           output += `\n\n--- Agent Conversation ---\n${conversation}`;
         }
@@ -3616,12 +3625,12 @@ Terse command-style prompts produce shallow, generic work.
   }
 
   async function viewAgentConversation(ctx: ExtensionCommandContext, record: AgentRecord) {
-    if (!record.session) {
+    const session = conversationSource(record);
+    if (!session) {
       ctx.ui.notify(`Agent is ${record.status === "queued" ? "queued" : "expired"} — no session available.`, "info");
       return;
     }
 
-    const session = record.session;
     const activity = agentActivity.get(record.id);
     let overlayOptions = getConversationOverlayOptions({ mode: "regular" });
 
@@ -3676,6 +3685,7 @@ Terse command-style prompts produce shallow, generic work.
       fleetView: isFleetViewEnabled(),
       agentMentions: getAgentMentionMode(),
       rememberAgents: getRememberAgents(),
+      releaseSessionOnComplete: manager.releaseSessionOnComplete,
       sessionLayout: getSessionLayout(),
       cacheRetention: getCacheRetention(),
       widgetMode: getWidgetMode(),
@@ -3961,6 +3971,13 @@ Terse command-style prompts produce shallow, generic work.
           label: "Remember agents",
           description: "Persist subagent sessions so `@handle` can resume one long after it finished",
           currentValue: getRememberAgents() ? "on" : "off",
+          values: ["on", "off"],
+        },
+        {
+          id: "releaseSessionOnComplete",
+          label: "Release completed sessions",
+          description: "Keep the result and Fleet row, but reopen saved conversations from disk on resume.",
+          currentValue: manager.releaseSessionOnComplete ? "on" : "off",
           values: ["on", "off"],
         },
         {
@@ -4274,6 +4291,9 @@ Terse command-style prompts produce shallow, generic work.
         const enabled = value === "on";
         setRememberAgents(enabled);
         notifyApplied(ctx, target, `Remember agents ${enabled ? "enabled" : "disabled"}`);
+      } else if (id === "releaseSessionOnComplete") {
+        manager.releaseSessionOnComplete = value === "on";
+        notifyApplied(ctx, target, `Release completed sessions ${value}`);
       } else if (id === "sessionLayout") {
         setSessionLayout(value as SessionLayout);
         notifyApplied(ctx, target, `Subagent session layout set to ${value}`);

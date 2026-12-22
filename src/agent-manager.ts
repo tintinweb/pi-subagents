@@ -27,6 +27,7 @@ import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
+import { savedSession } from "./saved-conversation.js";
 import type { AgentInvocation, AgentRecord, AgentTombstone, ChildSessionIds, ContextFile, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
@@ -56,7 +57,7 @@ export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
  * A child session's lifecycle (#332): `session-created` synchronously before its
  * extensions bind, `bound` once they have, and `disposed` once, when the session
  * is torn down or the run failed before the session reached the record. Not per run: a finished
- * agent keeps its session for resume until the record is removed.
+ * agent keeps its session until release or record eviction.
  */
 export type OnChildSession = (event: "session-created" | "bound" | "disposed", record: AgentRecord, ids: ChildSessionIds) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
@@ -360,8 +361,8 @@ interface ResumeOptions {
   /** Called when the session successfully compacts. */
   onCompaction?: (info: CompactionInfo) => void;
   /**
-   * Background resume only: called synchronously when the run actually starts —
-   * immediately, or later from drainQueue. Callers wire per-run side effects
+   * Called synchronously when the run actually starts — immediately, or
+   * for a queued background resume, from drainQueue. Wire per-run side effects
    * (output-file streaming) here rather than at the call site, so a resume that
    * is stopped while still queued never leaves a subscription behind: `abort()`
    * drops a queued record without reaching `settle()`, which is what would have
@@ -402,6 +403,8 @@ async function shutdownChildSession(session: AgentSession | undefined): Promise<
 }
 
 export class AgentManager {
+  /** Opt in only for callers that can reopen a completed agent by id. */
+  releaseSessionOnComplete = false;
   private agents = new Map<string, AgentRecord>();
   private cleanupInterval: ReturnType<typeof setInterval>;
   private onComplete?: OnAgentComplete;
@@ -631,11 +634,17 @@ export class AgentManager {
       );
     }
 
-    // A reclaimed id must not be live: the record would replace the one in the
-    // map, orphaning its run beyond the reach of stop and `abortAll()`.
-    // Callers reopen only what they found evicted; this keeps that true.
-    if (options.reclaim?.id !== undefined && this.agents.has(options.reclaim.id)) {
-      throw new Error(`Agent ${options.reclaim.id} is still in memory, so it cannot be reopened from its saved session.`);
+    // Replace a released row only for its own saved conversation. A concurrent
+    // second resume sees the new live record and must not orphan its run.
+    const previous = options.reclaim?.id !== undefined ? this.agents.get(options.reclaim.id) : undefined;
+    if (previous) {
+      if (!previous.released || options.resumeSessionFile !== previous.sessionFile
+        || previous.parentAgentId !== options.parentAgentId || previous.type !== type) {
+        throw new Error(`Agent ${previous.id} is still in memory, so it cannot be reopened from its saved session.`);
+      }
+      if (!savedSession(previous.sessionFile, previous.released)) {
+        throw new Error(`Agent ${previous.id} cannot resume: its saved conversation is missing or has changed.`);
+      }
     }
     const id = options.reclaim?.id ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
@@ -664,9 +673,9 @@ export class AgentManager {
       toolUses: 0,
       startedAt: Date.now(),
       abortController,
-      lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
-      ownUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
-      compactionCount: 0,
+      lifetimeUsage: previous?.lifetimeUsage ?? { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+      ownUsage: previous?.ownUsage ?? { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+      compactionCount: previous?.compactionCount ?? 0,
       // Raw tri-state (not coerced to a boolean): true = background, false =
       // foreground (has an inline tool-result surface), undefined = caller never
       // declared it (e.g. a cross-extension RPC spawn). The widget's background-
@@ -1465,6 +1474,7 @@ export class AgentManager {
       try {
         this.settleOutcome(record, await resumeAgent(session, prompt, {
           type: record.type,
+          onStarted: options?.onStarted,
           children: { manager: this, parentAgentId: id },
           maxTurns: options?.maxTurns ?? record.invocation?.maxTurns,
           onTurnEnd: options?.onTurnEnd,
@@ -1487,6 +1497,10 @@ export class AgentManager {
         }));
       } catch (err) {
         this.failResume(record, err);
+      } finally {
+        const finish = record.outputCleanup;
+        record.outputCleanup = undefined;
+        try { finish?.(); } catch { /* A transcript error must not skip child cleanup. */ }
       }
       this.detachParentAbort(record);
 
@@ -1498,6 +1512,7 @@ export class AgentManager {
     })();
     record.promise = run;
     await run;
+    this.scheduleRelease(record, run);
 
     return record;
   }
@@ -1690,6 +1705,7 @@ export class AgentManager {
   private reclaimable(name: string | undefined, id: string | undefined): string | undefined {
     if (name === undefined) return undefined;
     for (const record of this.agents.values()) {
+      if (record.id === id && record.released) continue;
       if (record.handle === name || record.alias === name) return undefined;
     }
     if (id !== undefined) {
@@ -1781,17 +1797,18 @@ export class AgentManager {
   /** Dispose a record's session and remove it from the map. */
   private removeRecord(id: string, record: AgentRecord): void {
     this.tombstone(record);
-    const session = record.session;
-    // Detached before the shutdown starts, so the record leaves the map at once and
-    // nothing can observe a session that is half torn down.
-    record.session = undefined;
     this.agents.delete(id);
     // A failed startup keeps its (rejected) entry so a late awaitStartup still
     // sees it; drop it with the record so the map can't grow unbounded.
     this.startups.delete(id);
-    // Fire-and-forget is right here and only here: this runs from the 60s cleanup timer
-    // and from `clearCompleted()` on session boundaries, with the process staying alive,
-    // so handlers get their full window. The quit path awaits instead — see dispose().
+    if (!record.released) this.detachSession(record);
+  }
+
+  private detachSession(record: AgentRecord): void {
+    const session = record.session;
+    record.session = undefined;
+    // Cleanup and early release both keep the process alive. Track the
+    // shutdown so dispose() can await it if the user quits in the meantime.
     const shutdown = shutdownChildSession(session).then(() => this.childDisposed(record));
     if (record.childSession) this.disposing.set(record.childSession.sessionId, { record, shutdown });
   }
@@ -2001,8 +2018,31 @@ export class AgentManager {
   private trackRun(record: AgentRecord, promise: Promise<string>): void {
     record.promise = promise;
     this.unsettled.add(promise);
-    const done = () => { this.unsettled.delete(promise); };
+    const done = () => {
+      this.unsettled.delete(promise);
+      this.scheduleRelease(record, promise);
+    };
     promise.then(done, done);
+  }
+
+  private scheduleRelease(record: AgentRecord, promise: Promise<string>): void {
+    // Nested children normally have no file. Keep those live for the full
+    // parent lifetime (#475); persisted children reopen only for their owner.
+    if (!this.releaseSessionOnComplete || record.workflowId !== undefined) return;
+    setImmediate(() => {
+      // Let the foreground caller finish saving its result. A new turn may
+      // already have started, or the user may have switched sessions.
+      if (this.agents.get(record.id) !== record || record.promise !== promise) return;
+      if (record.status !== "completed" || record.worktree || !record.sessionFile || !record.session) return;
+      if (this.unsettledInTree(record.id).length) return;
+      const manager = record.session.sessionManager;
+      const leafId = manager.getLeafId();
+      if (!leafId) return;
+      const checkpoint = { sessionId: manager.getSessionId(), leafId };
+      if (!savedSession(record.sessionFile, checkpoint)) return;
+      record.released = checkpoint;
+      this.detachSession(record);
+    });
   }
 
   /** Whether `record` is `rootId` itself or one of the agents it owns. */
@@ -2065,6 +2105,7 @@ export class AgentManager {
     // precede `subagents:disposed`, which index.ts emits once this resolves.
     await Promise.all([
       ...records.map(async record => {
+        if (record.released) return;
         await shutdownChildSession(record.session);
         this.childDisposed(record);
       }),
