@@ -23,6 +23,7 @@ import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
 import {
   createOutputFilePath,
+  ensureOutputFile,
   getOutputTranscriptDefault,
   streamToOutputFile,
   writeInitialEntry,
@@ -53,6 +54,8 @@ const NESTED_TOOL_NAMES = ["Agent", "get_subagent_result", "steer_subagent"] as 
 
 interface NestedSpawnOptions {
   description: string;
+  resumeSessionFile?: string;
+  reclaim?: { id: string };
   model?: Model<any>;
   maxTurns?: number;
   isolated?: boolean;
@@ -91,7 +94,11 @@ export interface NestedAgentManager {
     onSpawned?: (id: string) => void,
   ): Promise<{ id: string; record: AgentRecord }>;
   getRecord(id: string): AgentRecord | undefined;
-  resume(id: string, prompt: string, signal?: AbortSignal, options?: { maxTurns?: number }): Promise<AgentRecord | undefined>;
+  resume(id: string, prompt: string, signal?: AbortSignal, options?: {
+    maxTurns?: number;
+    isBackground?: boolean;
+    onStarted?: () => void;
+  }): Promise<AgentRecord | undefined>;
   /** The children `parentId` owns whose runs have settled. */
   settledChildren(parentId: string): AgentRecord[];
   /** Wait for one of `parentId`'s pending children to settle; false at once when none is pending. */
@@ -225,19 +232,31 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       ...isolationParam(isWorktreeIsolationEnabled()),
     }),
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+      let reopen: AgentRecord | undefined;
       if (params.resume) {
         const existing = context.manager.getRecord(params.resume);
         if (!ownsRecord(existing, context.parentAgentId)) {
           return textResult(`Nested agent not found or not owned by this parent: "${params.resume}".`, true);
         }
-        // Frontmatter authoritative, as on the spawn path; the manager falls
-        // back to the limit the child was spawned with, then the default.
-        const resumed = await context.manager.resume(params.resume, params.prompt, signal, {
-          maxTurns: getAgentConfigIn(loadRegistry(), existing.type)?.maxTurns ?? params.max_turns,
-        });
-        return resumed
-          ? textResult(readRecord(resumed, "inline", context), resumed.status === "error")
-          : textResult(`Failed to resume nested agent "${params.resume}".`, true);
+        if (!existing.released) {
+          const config = getAgentConfigIn(loadRegistry(), existing.type);
+          const isBackground = config?.runInBackground ?? params.run_in_background ?? false;
+          const resumed = await context.manager.resume(params.resume, params.prompt, isBackground ? undefined : signal, {
+            maxTurns: config?.maxTurns ?? params.max_turns,
+            isBackground,
+            onStarted: () => {
+              if (existing.session && existing.outputFile) {
+                existing.outputCleanup = streamToOutputFile(existing.session, existing.outputFile, existing.id, ctx.cwd, existing.session.messages.length);
+              }
+            },
+          });
+          if (!resumed) return textResult(`Failed to resume nested agent "${params.resume}".`, true);
+          if (isBackground) return textResult(`Nested agent started in background. Agent ID: ${resumed.id}`);
+          return textResult(readRecord(resumed, "inline", context), resumed.status === "error");
+        }
+        // Recheck depth and the current parent allowlist for the saved type.
+        // Never take the path, type or owner from a resume request.
+        reopen = existing;
       }
 
       if (context.depth >= context.maxSubagentDepth) {
@@ -249,7 +268,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
 
       // Reloaded per call so new agent files are picked up without a restart.
       const registry = loadRegistry();
-      const rawType = params.subagent_type;
+      const rawType = reopen?.type ?? params.subagent_type;
       // Strict resolve, never the fallback policy: a project-level
       // `fallbackSubagent` must not hand a nested caller an agent its allowlist
       // never named. The list stays allowlist-filtered so a typo can't enumerate
@@ -272,12 +291,15 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const config = getAgentConfigIn(registry, resolvedType);
       // Foreground regardless of `backgroundByDefault` — see the reasoning on
       // ResolveOptions. An explicit `true` here still opts in.
-      const invocation = resolveAgentInvocationConfig(config, params, {
+      const invocation = resolveAgentInvocationConfig(config, reopen ? {
+        max_turns: params.max_turns,
+        run_in_background: params.run_in_background,
+      } : params, {
         worktreeAllowed: isWorktreeIsolationEnabled(),
         defaultRunInBackground: false,
       });
-      let model = ctx.model;
-      if (invocation.modelInput) {
+      let model = reopen ? undefined : ctx.model;
+      if (!reopen && invocation.modelInput) {
         const resolvedModel = resolveModel(invocation.modelInput, ctx.modelRegistry);
         if (typeof resolvedModel === "string") {
           if (invocation.modelFromParams) return textResult(resolvedModel, true);
@@ -304,13 +326,14 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       const rootSessionId = context.manager.getRecord(context.parentAgentId)?.rootSessionId;
       const childDepth = context.depth + 1;
       const options: NestedSpawnOptions = {
-        description: params.description,
+        description: reopen?.description ?? params.description,
+        ...(reopen && { resumeSessionFile: reopen.sessionFile, reclaim: { id: reopen.id } }),
         model,
         maxTurns: invocation.maxTurns,
         isolated: invocation.isolated,
-        inheritContext: invocation.inheritContext,
-        thinkingLevel: invocation.thinking,
-        isolation: invocation.isolation,
+        inheritContext: reopen ? undefined : invocation.inheritContext,
+        thinkingLevel: reopen ? undefined : invocation.thinking,
+        isolation: reopen ? undefined : invocation.isolation,
         invocation: {
           thinking: invocation.thinking,
           maxTurns: invocation.maxTurns,
@@ -362,12 +385,14 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         const rec = context.manager.getRecord(id);
         if (!rec) return;
         rec.outputFile = createOutputFilePath(context.configCwd, id, transcriptSessionId);
-        writeInitialEntry(rec.outputFile, id, params.prompt, ctx.cwd);
+        if (reopen) ensureOutputFile(rec.outputFile);
+        else writeInitialEntry(rec.outputFile, id, params.prompt, ctx.cwd);
       };
       options.onSessionCreated = (session) => {
         const rec = childId === undefined ? undefined : context.manager.getRecord(childId);
         if (rec?.outputFile && childId !== undefined) {
-          rec.outputCleanup = streamToOutputFile(session, rec.outputFile, childId, ctx.cwd);
+          rec.outputCleanup = streamToOutputFile(session, rec.outputFile, childId, ctx.cwd,
+            reopen ? session.messages.length : undefined);
         }
       };
 

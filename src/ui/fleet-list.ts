@@ -17,6 +17,7 @@
 import { isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { hasAgentBadge, renderAgentName } from "../agent-color.js";
 import type { AgentManager } from "../agent-manager.js";
+import { conversationSource } from "../saved-conversation.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal } from "../usage.js";
 import { formatElapsedCompact } from "../workflow/progress.js";
@@ -303,7 +304,7 @@ export class FleetList {
   /**
    * Agents shown in the list, as a tree: each top-level agent, then its nested
    * children depth-first under it, siblings earliest-launched first so the ones
-   * started sooner sit at the top. Every row is openable (has a session), so Enter
+   * started sooner sit at the top. Rows can open live or saved conversations, so Enter
    * never dead-ends. Included: running/queued, plus the agent currently being
    * viewed, plus recently-finished ones (they linger briefly before dropping out).
    * Pending agents with no session yet are hidden until they start.
@@ -326,7 +327,7 @@ export class FleetList {
       id = all.find(a => a.id === id)?.parentAgentId;
     }
     const visible = all
-      .filter(a => a.workflowId === undefined && a.session && (
+      .filter(a => a.workflowId === undefined && (a.session || a.released) && (
         a.status === "running" || a.status === "queued"
         || pinned.has(a.id)
         || (a.completedAt != null && now - a.completedAt < FINISHED_LINGER_MS)
@@ -537,11 +538,11 @@ export class FleetList {
     }
     const record = entry.record;
     if (!this.ui) return;
-    if (!record.session) {
+    const session = conversationSource(record);
+    if (!session) {
       this.ui.notify(`Agent is ${record.status} — no session available.`, "info");
       return;
     }
-    const session = record.session;
     const activity = this.agentActivity.get(record.id);
     this.viewingAgentId = record.id;
     let overlayOptions = getConversationOverlayOptions({ mode: "regular" });

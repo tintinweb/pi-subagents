@@ -1556,6 +1556,8 @@ export async function resumeAgent(
     type: SubagentType;
     /** Drain the children this resumed turn starts, as `runAgent` does. */
     children?: ChildDrain;
+    /** Attach the foreground transcript only when this turn will prompt. */
+    onStarted?: () => void;
   },
 ): Promise<{ text: string; failure?: string } & Pick<RunResult, "aborted" | "steered">> {
   // Boundary for the history fallback: the session already holds prior turns,
@@ -1569,7 +1571,10 @@ export async function resumeAgent(
 
   try {
     // Already aborted: not prompted, as in `runAgent`.
-    if (options.signal?.aborted !== true) await session.prompt(prompt);
+    if (options.signal?.aborted !== true) {
+      options.onStarted?.();
+      await session.prompt(prompt);
+    }
     await drainChildren(session, options.children, run, options.signal, startLen, startedAt);
   } finally {
     collector.unsubscribe();
@@ -1599,7 +1604,7 @@ export async function steerAgent(
 /**
  * Get the subagent's conversation messages as formatted text.
  */
-export function getAgentConversation(session: AgentSession): string {
+export function getAgentConversation(session: Pick<AgentSession, "messages">): string {
   const parts: string[] = [];
 
   for (const msg of session.messages) {

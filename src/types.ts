@@ -242,6 +242,8 @@ export interface AgentRecord {
    */
   stopReason?: "session_end";
   session?: AgentSession;
+  /** The verified checkpoint of a completed session released before record eviction. */
+  released?: { sessionId: string; leafId: string };
   /** Set from `subagents:child:session-created` until `subagents:child:disposed` (#332). */
   childSession?: ChildSessionIds;
   abortController?: AbortController;

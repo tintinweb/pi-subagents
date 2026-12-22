@@ -194,6 +194,8 @@ export interface SubagentsSettings {
    * `sessionLayout`.
    */
   rememberAgents?: boolean;
+  /** Drop the live session of a completed, persisted agent. Off by default. */
+  releaseSessionOnComplete?: boolean;
   /**
    * Where a persisted subagent's session file is created. Defaults to
    * `per-parent`: a folder named after the spawning session's id, beside that
@@ -425,6 +427,7 @@ export interface SettingsAppliers {
   setFleetView: (b: boolean) => void;
   setAgentMentions: (mode: AgentMentionMode) => void;
   setRememberAgents: (b: boolean) => void;
+  setReleaseSessionOnComplete?: (b: boolean) => void;
   setSessionLayout: (layout: SessionLayout) => void;
   setCacheRetention: (v: CacheRetentionSetting) => void;
   setWidgetMode: (mode: WidgetMode) => void;
@@ -516,6 +519,7 @@ export const SETTING_DEFAULTS: { readonly [K in keyof Required<SubagentsSettings
   fleetView: true,
   agentMentions: "model",
   rememberAgents: true,
+  releaseSessionOnComplete: false,
   sessionLayout: "per-parent",
   cacheRetention: "inherit",
   widgetMode: "background",
@@ -599,6 +603,9 @@ function sanitize(raw: unknown): SubagentsSettings {
   }
   if (typeof r.rememberAgents === "boolean") {
     out.rememberAgents = r.rememberAgents;
+  }
+  if (typeof r.releaseSessionOnComplete === "boolean") {
+    out.releaseSessionOnComplete = r.releaseSessionOnComplete;
   }
   if (typeof r.sessionLayout === "string" && VALID_SESSION_LAYOUTS.has(r.sessionLayout)) {
     out.sessionLayout = r.sessionLayout as SessionLayout;
@@ -780,6 +787,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.fleetView === "boolean") appliers.setFleetView(s.fleetView);
   if (s.agentMentions) appliers.setAgentMentions(s.agentMentions);
   if (typeof s.rememberAgents === "boolean") appliers.setRememberAgents(s.rememberAgents);
+  if (typeof s.releaseSessionOnComplete === "boolean") appliers.setReleaseSessionOnComplete?.(s.releaseSessionOnComplete);
   if (s.sessionLayout) appliers.setSessionLayout(s.sessionLayout);
   if (s.cacheRetention) appliers.setCacheRetention(s.cacheRetention);
   if (s.widgetMode) appliers.setWidgetMode(s.widgetMode);

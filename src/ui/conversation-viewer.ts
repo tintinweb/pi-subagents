@@ -9,6 +9,7 @@ import { type AgentSession, getMarkdownTheme, ToolExecutionComponent } from "@ea
 import { type Component, type Focusable, Input, Markdown, type MarkdownOptions, type MarkdownTheme, matchesKey, type OverlayOptions, ScrollView, type ScrollViewScrollbar, stripTerminalSequences, type TUI, type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { renderAgentName } from "../agent-color.js";
 import { extractText } from "../context.js";
+import type { ConversationSource } from "../saved-conversation.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../usage.js";
 import { formatElapsed } from "../workflow/progress.js";
@@ -234,7 +235,7 @@ export class ConversationViewer implements Component, Focusable {
 
   constructor(
     private tui: TUI,
-    private session: AgentSession,
+    private session: ConversationSource,
     private record: AgentRecord,
     private activity: AgentActivity | undefined,
     private theme: Theme,
@@ -278,6 +279,7 @@ export class ConversationViewer implements Component, Focusable {
       render: width => this.buildContentLines(width),
       invalidate: () => {},
     }, { follow: "end", scrollbar: this.fullscreen ? scrollbarMode : "hidden" });
+    if (!("subscribe" in session)) return;
     this.unsubscribe = session.subscribe(event => {
       if (this.closed) return;
       if (this.fullscreen && !this.scrollView.isFollowingEnd && event.type === "message_start" && ["user", "assistant", "toolResult", "bashExecution"].includes(event.message.role)) {
@@ -893,6 +895,7 @@ export class ConversationViewer implements Component, Focusable {
       // finished messages, so the arguments are final. No setArgsComplete() or
       // markExecutionStarted() — both request a render, and this runs inside
       // one; the former also makes the edit renderer re-read the file.
+      const session = this.session;
       const component = new ToolExecutionComponent(
         call.name,
         call.id,
@@ -902,7 +905,9 @@ export class ConversationViewer implements Component, Focusable {
         // pi's resolution for the agent's own session: builtin and extension
         // renderers, and extension overrides. `{}` for a tool no registry knows,
         // so it gets the bounded, expandable fallback rather than a raw dump.
-        this.session.extensionRunner.resolveToolRenderers(call.name, () => this.session.getToolDefinition(call.name)) ?? {},
+        "extensionRunner" in session
+          ? session.extensionRunner.resolveToolRenderers(call.name, () => session.getToolDefinition(call.name)) ?? {}
+          : {},
         this.tui,
         this.session.sessionManager.getCwd(),
       );
