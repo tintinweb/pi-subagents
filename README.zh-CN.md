@@ -75,7 +75,7 @@ https://github.com/user-attachments/assets/8685261b-9338-4fea-8dfe-1c590d5df543
 - **轮次上限时优雅收尾**：代理在被强制中止前会收到“收尾”警告，从而产出干净、可用的部分结果，而不是被截断的输出
 - **代理类型不区分大小写**：`"explore"`、`"Explore"`、`"EXPLORE"` 都可以。如果一个类型无法解析为恰好一个**已启用**的代理（未知、已禁用，或两个代理仅大小写不同导致歧义），则会回退到 general-purpose 并附带说明；若设置了 [`fallbackSubagent: none`](README.md#persistent-settings)，则直接拒绝
 - **模糊模型选择**：按名称（`"haiku"`、`"sonnet"`）而非完整 ID 指定模型，并自动筛选出可用/已配置的模型
-- **上下文继承**：可选择把父对话分叉给子代理，让它了解之前讨论过的内容
+- **上下文继承**：`inherit_context` 只传递对话文本，不含工具结果。要让子代理用父代理的模型接着处理工具结果，可以用 [`fork`](README.md#fork)。
 - **持久化代理记忆**：三种作用域（project、local、user），对没有写入工具的代理自动回退为只读
 - **Git worktree 隔离**：在隔离的仓库副本中运行代理；完成时变更会自动提交到分支
 - **技能预加载**：把指定的技能注入代理的系统提示词，从 `.pi/skills/`、`.agents/skills/` 和全局位置查找技能（支持 pi 标准的 `<name>/SKILL.md` 目录布局）
@@ -162,7 +162,7 @@ Agent({
 **完全禁用此功能**：`/agents → Settings → Scheduling → disabled` 会从 `Agent` 工具定义中移除 `schedule`（不占用 LLM 上下文），隐藏对应菜单项，并停止所有活动的调度器。工具定义层面的移除在下一个 pi 会话生效；运行时的停止立即生效。可在同一菜单中重新启用。
 
 限制：
-- `schedule` 不能与 `inherit_context`（触发时不存在父对话）或 `resume`（调度总是创建新代理）同时使用。
+- `schedule` 不能与 `fork`、`inherit_context`（触发时不存在父对话）或 `resume`（调度总是创建新代理）同时使用。
 - `run_in_background: false` 会被拒绝：定时任务始终在后台运行。省略该参数或传入 `true` 均可。
 - 定时触发会绕过 `maxConcurrent` 队列，因此 5 分钟间隔的任务不会被长时间运行的手动代理推迟。
 - **无头模式（headless）的 `pi -p` 不会等待定时子代理。**
