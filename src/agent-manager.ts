@@ -25,6 +25,7 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { type AgentRecordEntryData, worktreeLost } from "./agent-record-entry.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
+import { disposeChildModelRuntime } from "./child-context.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
 import type { AgentInvocation, AgentRecord, AgentTombstone, ChildSessionIds, ContextFile, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
@@ -399,6 +400,7 @@ async function shutdownChildSession(session: AgentSession | undefined): Promise<
   } catch { /* a partial session must degrade, not take the teardown down with it */ }
   // Always, even on timeout: disposal is what this function ultimately exists to do.
   try { session?.dispose?.(); } catch { /* ignore */ }
+  await disposeChildModelRuntime(session);
 }
 
 export class AgentManager {
