@@ -10,7 +10,7 @@ import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-
 import {
   type AgentSession,
   type AgentSessionEvent,
-  createAgentSession,
+  type CreateAgentSessionOptions,
   createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
@@ -24,7 +24,7 @@ import {
 import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
 import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
-import { runInChildSessionContext } from "./child-context.js";
+import { createChildSession, disposeChildModelRuntime, runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
@@ -1389,24 +1389,11 @@ export async function runAgent(
         })
       : SessionManager.inMemory(effectiveCwd);
 
-  // Pi 0.80.8 replaced createAgentSession's modelRegistry option with
-  // modelRuntime, but ExtensionContext still exposes only the registry facade.
-  // Pass both so the full supported Pi range retains the parent's providers.
-  const parentModelRuntime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
-  const sessionOpts: Parameters<typeof createAgentSession>[0] & {
-    modelRegistry: ExtensionContext["modelRegistry"];
-    modelRuntime?: unknown;
-  } = {
+  const sessionOpts: CreateAgentSessionOptions = {
     cwd: effectiveCwd,
     agentDir,
     sessionManager,
     settingsManager: sessionSettingsManager,
-    modelRegistry: ctx.modelRegistry,
-    // `as never` is what keeps this assignable across the supported Pi range:
-    // pre-0.80.8 the field exists only via the `modelRuntime?: unknown` shim
-    // above, while newer Pi types it as `ModelRuntime` — a shape an opaque
-    // `unknown` read off the private facade field can never satisfy.
-    ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
     model,
     tools: sessionTools,
     customTools: [...nestedTools, ...structuredTools],
@@ -1419,7 +1406,9 @@ export async function runAgent(
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
-  const { session, modelFallbackMessage } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  const { session, modelFallbackMessage } = await runInChildSessionContext(() =>
+    createChildSession(ctx.modelRegistry, noExtensions, sessionOpts),
+  );
   // Pi could not use the model the reopened conversation recorded and fell back
   // to its default. Warned the way pi warns at its own session start, and the
   // way an out-of-scope model is warned: to the user, not the model.
@@ -1438,15 +1427,22 @@ export async function runAgent(
   // post-bind filter is needed. All ExtensionBindings fields are optional.
   // Synchronously, on this call stack: a permission extension registers the child here,
   // and must have done so before its own instance loads inside bindExtensions (#332).
-  options.onBeforeBind?.(session);
-  await session.bindExtensions({
-    onError: (err) => {
-      options.onToolActivity?.({
-        type: "end",
-        toolName: `extension-error:${err.extensionPath}`,
-      });
-    },
-  });
+  try {
+    options.onBeforeBind?.(session);
+    await session.bindExtensions({
+      onError: (err) => {
+        options.onToolActivity?.({
+          type: "end",
+          toolName: `extension-error:${err.extensionPath}`,
+        });
+      },
+    });
+  } catch (error) {
+    // The manager only acquires the session in onSessionCreated, after binding.
+    try { session.dispose?.(); } catch { /* preserve the binding error */ }
+    await disposeChildModelRuntime(session);
+    throw error;
+  }
 
   // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
   // the ACTIVE set still needs managing: pi activates only its four default
