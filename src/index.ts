@@ -642,6 +642,10 @@ export default function (pi: ExtensionAPI) {
   }, (record, message) => {
     pi.events.emit("subagents:steered", { ...toSubagentInfo(record), message });
   }, (record) => {
+    // Refresh FleetView once a non-workflow agent's session exists: spawn/start
+    // calls fleet.update() before createAgentSession() finishes, when
+    // record.session is still undefined, causing FleetList to clear its timer.
+    if (record.session && record.workflowId === undefined) fleet.update();
     // A `queued` or `running` record, so an agent the process loses before it
     // settles still leaves something behind: the next session reports it and
     // resume can reopen it (findLostAgentEntries). The settle record supersedes

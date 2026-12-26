@@ -141,4 +141,51 @@ describe("FleetView wiring (real extension lifecycle)", () => {
     await lifecycle.get("session_shutdown")?.({}, ctxWith(uiCtx()));
     expect(ui.setWidget).toHaveBeenCalledWith("fleet", undefined); // dispose cleared it
   });
+
+  it("registers the belowEditor widget while a background agent is still running once its session arrives asynchronously", async () => {
+    let fireSessionCreated: ((session: any) => void) | undefined;
+    let resolveRun: ((result: any) => void) | undefined;
+    vi.mocked(runAgent).mockImplementation((_ctx, _type, _prompt, opts) => {
+      fireSessionCreated = opts?.onSessionCreated;
+      return new Promise((resolve) => {
+        resolveRun = resolve;
+      });
+    });
+
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+
+    const ui = uiCtx();
+    await lifecycle.get("tool_execution_start")?.({}, ctxWith(ui));
+
+    const spawn = await tools.get("Agent").execute(
+      "tc-async",
+      { prompt: "go", description: "slow startup", subagent_type: "general-purpose", run_in_background: true },
+      undefined,
+      undefined,
+      ctxWith(uiCtx()),
+    );
+    expect(textOf(spawn)).toMatch(/Agent ID:/);
+    await flush();
+
+    // Before session creation, FleetView has no openable row and has not registered.
+    expect(ui.setWidget.mock.calls.filter(c => c[0] === "fleet" && typeof c[1] === "function")).toHaveLength(0);
+
+    // Session finishes initializing while the agent is still running (runAgent has not settled).
+    expect(fireSessionCreated).toBeDefined();
+    const fakeSession = {
+      dispose: vi.fn(),
+      subscribe: vi.fn(() => vi.fn()),
+      messages: [],
+      sessionManager: { getSessionFile: () => undefined },
+    };
+    fireSessionCreated!(fakeSession);
+
+    const fleetRegs = ui.setWidget.mock.calls.filter(c => c[0] === "fleet" && typeof c[1] === "function");
+    expect(fleetRegs.length, "fleet widget should register as soon as the session is created").toBeGreaterThan(0);
+
+    resolveRun!({ responseText: "done", session: fakeSession, aborted: false, steered: false });
+    await flush();
+    await lifecycle.get("session_shutdown")?.({}, ctxWith(uiCtx()));
+  });
 });
