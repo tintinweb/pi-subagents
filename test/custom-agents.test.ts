@@ -1082,12 +1082,12 @@ Good body.`);
   describe("Claude Code tool names", () => {
     it("maps built-in names case-insensitively and Glob/MultiEdit to their pi names", () => {
       writeAgent("cc", `---
-tools: Read, Grep, glob, LS, Bash, Edit, MultiEdit, Write, WebFetch
+tools: Read, Grep, glob, LS, Bash, PowerShell, Edit, MultiEdit, Write, WebFetch
 ---
 Prompt.`);
       const agent = loadCustomAgents(tmpDir).get("cc")!;
       // WebFetch has no pi built-in: it passes through so runAgent still warns about it.
-      expect(agent.builtinToolNames).toEqual(["read", "grep", "find", "ls", "bash", "edit", "write", "WebFetch"]);
+      expect(agent.builtinToolNames).toEqual(["read", "grep", "find", "ls", "bash", "powershell", "edit", "write", "WebFetch"]);
       expect(agent.mcpToolPatterns).toBeUndefined();
     });
 

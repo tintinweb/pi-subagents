@@ -5,7 +5,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_TOOL_NAMES } from "./agent-types.js";
+import { BUILTIN_TOOL_NAMES, KNOWN_BUILTIN_TOOL_NAMES } from "./agent-types.js";
 import {
   isPackageResourceExcluded,
   MAX_PACKAGE_RESOURCE_BYTES,
@@ -370,7 +370,7 @@ const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multied
  */
 function normalizeToolName(name: string): string {
   const lower = name.toLowerCase();
-  return BUILTIN_TOOL_NAMES.find(b => b === lower) ?? CLAUDE_CODE_TOOL_ALIASES[lower] ?? name;
+  return KNOWN_BUILTIN_TOOL_NAMES.find(b => b === lower) ?? CLAUDE_CODE_TOOL_ALIASES[lower] ?? name;
 }
 
 /**

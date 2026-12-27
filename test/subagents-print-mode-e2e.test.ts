@@ -387,6 +387,38 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
       expect(seen.parent.every((r) => r === undefined)).toBe(true);
     });
   });
+
+  it("gives default agents powershell instead of bash when the host exposes powershell alone (#505)", async () => {
+    for (const subagentType of ["general-purpose", "Explore"]) {
+      run = await runPrintMode({
+        prompt: `Spawn ${subagentType}.`,
+        defaultTools: ["read", "powershell", "edit", "write"],
+        respond: routeBySession({
+          parentInitial: agentCall({
+            subagent_type: subagentType,
+            description: `check ${subagentType} shell`,
+            prompt: "Reply OK.",
+            run_in_background: true,
+          }),
+          parentFinal: "done",
+          subagent: "OK",
+        }),
+      });
+      await run.manager?.waitForAll();
+
+      const id = /Agent ID: (\S+)/.exec(agentToolResults(run.parentSession).join("\n"))?.[1];
+      expect(id).toBeTruthy();
+      const record = run.manager?.getRecord(id as string) as {
+        session?: { getActiveToolNames(): string[] };
+      };
+      const childActive = record.session?.getActiveToolNames() ?? [];
+      expect(childActive).toContain("powershell");
+      expect(childActive).not.toContain("bash");
+
+      await run.dispose();
+      run = undefined;
+    }
+  });
 });
 
 // Opt-in real-LLM smoke tests — exercise the SAME runner against a live model

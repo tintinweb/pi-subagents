@@ -88,6 +88,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 
 vi.mock("../src/agent-types.js", () => ({
   BUILTIN_TOOL_NAMES: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+  KNOWN_BUILTIN_TOOL_NAMES: ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"],
   getConfig: vi.fn(() => ({
     displayName: "Explore",
     description: "Explore",
@@ -974,6 +975,7 @@ function mockRegistry(opts: Record<string, any>): string[] {
     ? [...opts.tools, ...customNames]
     : [
         ...BUILTINS_7,
+        "powershell",
         ...loaderExtensionsRef.current.extensions.flatMap((e) => [...e.tools.keys()]),
         ...customNames,
       ];
@@ -2194,7 +2196,7 @@ describe("agent-runner master tool allowlist", () => {
     const opts = createAgentSession.mock.calls[0][0];
     expect(opts.tools).toBeUndefined();
     expect(new Set(opts.excludeTools)).toEqual(
-      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash"]),
+      new Set([...Object.values(SUBAGENT_TOOL_NAMES), "bash", "powershell"]),
     );
 
     // The active set is repaired AFTER bindExtensions (tools may register during
@@ -3080,6 +3082,113 @@ describe("agent-runner unknown built-in tools", () => {
       .map((c) => c[0]?.toolName)
       .filter((n): n is string => typeof n === "string" && n.startsWith("tools-error:"));
     expect(errorMessages).toEqual([]);
+  });
+
+  it("recognizes powershell as a known built-in without warning or zero-tool refusal (#505)", async () => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: false }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: false, builtinToolNames: ["powershell"] }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(["powershell"]);
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+    const onToolActivity = vi.fn();
+
+    await runAgent(ctx, "Explore", "go", { pi, onToolActivity });
+
+    const errorMessages = onToolActivity.mock.calls
+      .map((c) => c[0]?.toolName)
+      .filter((n): n is string => typeof n === "string" && n.startsWith("tools-error:"));
+    expect(errorMessages).toEqual([]);
+    expect(lastToolsPassed()).toEqual(["powershell"]);
+  });
+});
+
+// ─── parent shell tool matching (#505) ───────────────────────────────────
+describe("agent-runner powershell host shell matching", () => {
+  const psPi = (active: string[]) => ({ getActiveTools: () => active }) as any;
+
+  it("replaces bash with powershell for default agents when parent has powershell without bash", async () => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: false }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: false, builtinToolNames: undefined, isDefault: true }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "general-purpose", "go", { pi: psPi(["read", "powershell", "edit", "write"]) });
+
+    expect(lastToolsPassed()).toContain("powershell");
+    expect(lastToolsPassed()).not.toContain("bash");
+  });
+
+  it("replaces bash with powershell for Explore in dynamic mode and excludes bash", async () => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: true }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: true, builtinToolNames: ["read", "bash", "grep", "find", "ls"], isDefault: true }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(["read", "bash", "grep", "find", "ls"]);
+    withExtensions({ "/ext/mcp.ts": ["mcp"] });
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "Explore", "go", { pi: psPi(["read", "powershell", "edit", "write"]) });
+
+    const opts = createAgentSession.mock.calls[0][0];
+    expect(opts.excludeTools).toContain("bash");
+    expect(opts.excludeTools).not.toContain("powershell");
+    const activated = new Set(session.setActiveToolsByName.mock.calls[0][0]);
+    expect(activated.has("powershell")).toBe(true);
+    expect(activated.has("bash")).toBe(false);
+  });
+
+  it.each<[string, string[]]>([
+    ["parent has bash only", ["read", "bash", "edit", "write"]],
+    ["parent has both bash and powershell", ["read", "bash", "powershell", "edit", "write"]],
+    ["parent has neither shell tool", ["read", "grep"]],
+  ])("keeps bash when %s", async (_, active) => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: false }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: false, builtinToolNames: undefined, isDefault: true }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "general-purpose", "go", { pi: psPi(active) });
+
+    expect(lastToolsPassed()).toContain("bash");
+    expect(lastToolsPassed()).not.toContain("powershell");
+  });
+
+  it("does not substitute powershell when bash is explicitly disallowed", async () => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: false }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: false, builtinToolNames: undefined, isDefault: true, disallowedTools: ["bash"] }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "general-purpose", "go", { pi: psPi(["read", "powershell", "edit", "write"]) });
+
+    expect(lastToolsPassed()).not.toContain("bash");
+    expect(lastToolsPassed()).not.toContain("powershell");
+  });
+
+  it("does not rewrite an explicit bash entry on a custom agent", async () => {
+    vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: false }));
+    vi.mocked(getAgentConfig).mockReturnValueOnce(
+      makeAgentConfig({ extensions: false, builtinToolNames: ["read", "bash"], isDefault: undefined }),
+    );
+    vi.mocked(getToolNamesForType).mockReturnValueOnce(["read", "bash"]);
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "custom", "go", { pi: psPi(["read", "powershell", "edit", "write"]) });
+
+    expect(lastToolsPassed()).toEqual(["read", "bash"]);
   });
 });
 
