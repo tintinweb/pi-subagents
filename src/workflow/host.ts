@@ -44,6 +44,7 @@ import type { AgentRecord, ThinkingLevel } from "../types.js";
 import { getLifetimeTotal } from "../usage.js";
 import type { WorkflowGateResult, WorkflowHost, WorkflowSpawnRequest, WorkflowSpawnResult } from "./runtime.js";
 import { resolveWorkflowSource } from "./saved.js";
+import { trackInFlight } from "./task.js";
 
 /**
  * Wall-clock bound on a `gate` command. Generous — a gate is routinely a test
@@ -70,6 +71,8 @@ export interface WorkflowHostOptions {
    */
   workflowId?: string;
   gateTimeoutMs?: number;
+  /** Holds each spawn, resume and gate until it ends, so a stop can wait for them. */
+  inFlight?: Set<Promise<unknown>>;
 }
 
 /**
@@ -219,6 +222,9 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
    * decided from one behaviour, whichever route the command took.
    */
   async function executeGate(command: string, cwd: string): Promise<WorkflowGateResult> {
+    // The runtime goes from a finished child to its gate without checking for
+    // an abort, so a stop landing in between would start a command afterwards.
+    if (deps.signal?.aborted) return { ok: false, output: "Workflow aborted." };
     const result = await pi.exec(GATE_SHELL[0], [GATE_SHELL[1], command], {
       cwd,
       timeout: deps.gateTimeoutMs ?? DEFAULT_GATE_TIMEOUT_MS,
@@ -287,7 +293,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
     }
   }
 
-  return {
+  const host = {
     async spawnAgent(request) {
       const dispatch = resolveSpawnType(request.agentType);
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
@@ -513,5 +519,15 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // session's own directory, which is where a non-isolated child worked.
       return await executeGate(command, gate.cwd ?? ctx.cwd);
     },
+  } satisfies WorkflowHost;
+
+  const track = <T>(call: Promise<T>): Promise<T> =>
+    deps.inFlight !== undefined ? trackInFlight(deps.inFlight, call) : call;
+  return {
+    ...host,
+    spawnAgent: request => track(host.spawnAgent(request)),
+    resumeAgent: (agentId, prompt, onResolved, onProgress) =>
+      track(host.resumeAgent(agentId, prompt, onResolved, onProgress)),
+    runGate: (command, gate) => track(host.runGate(command, gate)),
   };
 }

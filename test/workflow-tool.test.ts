@@ -695,6 +695,36 @@ describe("createWorkflowHost — abort, resume and gate", () => {
     expect(gate?.ok).toBe(false);
     expect(gate?.output).toMatch(/timed out/);
   });
+
+  // Pinned here because a stop over the bus cannot show it: the manager's own
+  // tracking also covers a spawned agent.
+  it("holds a spawn in inFlight until it ends", async () => {
+    let finish!: (settled: AgentRecord) => void;
+    const stub = stubManager(() => new Promise<AgentRecord>((resolve) => { finish = resolve; }));
+    const inFlight = new Set<Promise<unknown>>();
+    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager, inFlight });
+
+    const spawned = host.spawnAgent(request());
+    expect([...inFlight]).toEqual([spawned]);
+
+    finish(record());
+    await spawned;
+    expect(inFlight.size).toBe(0);
+  });
+
+  // The runtime goes from a finished child straight to its gate, so a stop that
+  // lands in between is only seen here.
+  it("does not start a gate once the run is aborted", async () => {
+    const exec = vi.fn(async () => execResult());
+    const controller = new AbortController();
+    const host = createWorkflowHost({
+      pi: { exec } as any, ctx: ctx(), manager: stubManager().manager, signal: controller.signal,
+    });
+    controller.abort();
+
+    expect(await host.runGate?.("npm test", { agentId: "wf-agent-0" })).toEqual({ ok: false, output: "Workflow aborted." });
+    expect(exec).not.toHaveBeenCalled();
+  });
 });
 
 /* ------------------------------------------------------------------------- *

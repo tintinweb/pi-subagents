@@ -3144,6 +3144,38 @@ describe("AgentManager — waitForSettled (#443)", () => {
     expect(settled).toBe(true);
   });
 
+  // A workflow run has no record of its own, only agents stamped with its id.
+  // An agent below one carries just `parentAgentId`, so the walk has to reach
+  // the stamped agent first.
+  it("waits for a workflow's agents by run id", async () => {
+    const gates = new Map<string, () => void>();
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt) => {
+      await new Promise<void>((resolve) => gates.set(prompt, resolve));
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const agentId = manager.spawn(mockPi, mockCtx, "general-purpose", "agent", { description: "agent", workflowId: "wf-1" });
+    const nestedId = manager.spawn(mockPi, mockCtx, "general-purpose", "nested", {
+      description: "nested", isBackground: true, parentAgentId: agentId, depth: 2,
+    });
+    manager.spawn(mockPi, mockCtx, "general-purpose", "other", { description: "other", workflowId: "wf-2" });
+    await vi.waitFor(() => expect(gates.size).toBe(3));
+    expect(manager.getRecord(nestedId)!.workflowId).toBeUndefined();
+
+    expect(manager.isSettling("wf-1")).toBe(true);
+    expect(await manager.waitForSettled("wf-1", 20)).toBe(false);
+
+    gates.get("agent")!();
+    await manager.getRecord(agentId)!.promise;
+    expect(await manager.waitForSettled("wf-1", 20), "the nested agent is still running").toBe(false);
+
+    gates.get("nested")!();
+    expect(await manager.waitForSettled("wf-1", 5_000)).toBe(true);
+    expect(manager.isSettling("wf-1")).toBe(false);
+    expect(manager.isSettling("wf-2"), "another run's agent is not this run's").toBe(true);
+    gates.get("other")!();
+  });
+
   it("reports false at the bound when a descendant never settles", async () => {
     const { parentId, openGate } = parentAndStubbornChild();
 

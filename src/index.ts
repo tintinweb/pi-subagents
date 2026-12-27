@@ -96,7 +96,7 @@ import { extractMeta, type WorkflowMeta, workflowCallName } from "./workflow/met
 import { elapsedMs, formatElapsed } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
-import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, savedRunResumable, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
+import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, savedRunResumable, trackInFlight, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { workflowToolDescription } from "./workflow/tool-description.js";
 import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
@@ -1032,9 +1032,10 @@ export default function (pi: ExtensionAPI) {
           },
           steer: (id, message) => manager.steer(id, message),
         },
-        // Read-only snapshots of workflow runs, for `workflow_get` / `workflow_list`.
-        // A run is top-level, so there is no ownership to guard. `get` carries the
-        // live per-agent detail; `list` is summaries only.
+        // Snapshots of workflow runs for `workflow_get` / `workflow_list`, and what
+        // `workflow_stop` needs to end one. A run is top-level, so there is no
+        // ownership to guard. `get` carries the live per-agent detail; `list` is
+        // summaries only.
         workflows: {
           get: (id) => {
             const task = workflowTasks.get(id);
@@ -1043,6 +1044,13 @@ export default function (pi: ExtensionAPI) {
             return entry ? savedWorkflowDetail(entry) : undefined;
           },
           list: () => [...workflowTasks.values()].map(task => toWorkflowInfo(task)),
+          isSettling: (id) => {
+            const task = workflowTasks.get(id);
+            return task !== undefined && (task.inFlight.size > 0 || manager.isSettling(id));
+          },
+          abort: (id) => { workflowTasks.get(id)?.abortController.abort(); },
+          waitForSettled: (id, timeoutMs) =>
+            manager.waitForSettled(id, timeoutMs, () => workflowTasks.get(id)?.inFlight ?? []),
         },
       });
       // Broadcast readiness so extensions loaded alongside us can discover us.
@@ -1333,6 +1341,7 @@ export default function (pi: ExtensionAPI) {
     rpcHandle?.unsubList();
     rpcHandle?.unsubWorkflowGet();
     rpcHandle?.unsubWorkflowList();
+    rpcHandle?.unsubWorkflowStop();
     rpcHandle = undefined;
     currentCtx = undefined;
     // Only release the global slot if this activation claimed it — a child
@@ -2866,7 +2875,12 @@ Terse command-style prompts produce shallow, generic work.
    * manager, so neither can say whether a run is still going.
    */
   const workflowRuns = new Set<Promise<void>>();
-  function trackWorkflowRun(run: Promise<void>): void {
+  function trackWorkflowRun(task: WorkflowTask, start: () => Promise<void>): void {
+    // Also what a stop of this run waits for: its status and saved record are
+    // final once this settles. Tracked before `start` is called, because the run
+    // announces `subagents:workflow_started` synchronously: a listener that stops
+    // it from inside that event must find it in flight, not "not running".
+    const run = trackInFlight(task.inFlight, Promise.resolve().then(start));
     workflowRuns.add(run);
     // `.catch` backstop: runWorkflowTask and notifyWorkflowFinished are both
     // non-throwing by contract, but this guarantees a detached run can never
@@ -2938,6 +2952,7 @@ Terse command-style prompts produce shallow, generic work.
           signal: task.abortController.signal,
           rootSessionId: ctx.sessionManager.getSessionId(),
           workflowId: task.id,
+          inFlight: task.inFlight,
         }),
         onProgress: entries => {
           if (entries.length === 0) return;
@@ -3178,7 +3193,7 @@ Terse command-style prompts produce shallow, generic work.
 
       // Background, like Claude Code: the id comes back now and the run keeps
       // going without the tool call.
-      trackWorkflowRun(runWorkflowTask(ctx, task).then(() => {
+      trackWorkflowRun(task, () => runWorkflowTask(ctx, task).then(() => {
         saveWorkflowRun(task);
         notifyWorkflowFinished(task);
       }));
@@ -3392,7 +3407,7 @@ Terse command-style prompts produce shallow, generic work.
     // it notifies the model through the same outbox a background SubagentWorkflow
     // uses, so the model can react — under `-p` the headless drain keeps the run
     // open until then.
-    trackWorkflowRun(runWorkflowTask(ctx, task).then(() => {
+    trackWorkflowRun(task, () => runWorkflowTask(ctx, task).then(() => {
       // Stopped by session_shutdown: the session is gone, so there is no card
       // to save and no model to tell.
       if (sessionEnded) return;
