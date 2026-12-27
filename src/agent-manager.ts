@@ -1959,12 +1959,20 @@ export class AgentManager {
    *
    * Loops until a pass finds nothing unsettled: a descendant can be spawned,
    * and a record resumed with a new promise, while the tree unwinds.
+   *
+   * `id` may be a workflow run's, for every agent of that run. `alsoPending` is
+   * read on each pass, for work outside the manager under the same deadline.
    */
-  async waitForSettled(id: string, timeoutMs: number): Promise<boolean> {
+  async waitForSettled(
+    id: string,
+    timeoutMs: number,
+    alsoPending: () => Iterable<Promise<unknown>> = () => [],
+  ): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
     const settled = (async () => {
-      for (let pending = this.unsettledInTree(id); pending.length > 0; pending = this.unsettledInTree(id)) {
+      const unsettled = () => [...this.unsettledInTree(id), ...alsoPending()];
+      for (let pending = unsettled(); pending.length > 0; pending = unsettled()) {
         await Promise.allSettled(pending);
       }
       return true;
@@ -2005,10 +2013,13 @@ export class AgentManager {
     promise.then(done, done);
   }
 
-  /** Whether `record` is `rootId` itself or one of the agents it owns. */
+  /**
+   * Whether `record` is `rootId` itself or one of the agents it owns. The root
+   * may be a workflow run's id, which owns the run's agents and all below them.
+   */
   private isInTree(record: AgentRecord, rootId: string): boolean {
     for (let r: AgentRecord | undefined = record; r; r = r.parentAgentId ? this.agents.get(r.parentAgentId) : undefined) {
-      if (r.id === rootId) return true;
+      if (r.id === rootId || r.workflowId === rootId) return true;
     }
     return false;
   }

@@ -112,7 +112,7 @@ Every run journals each settled `agent()` call as `<run id>.workflow.jsonl` in t
 Four things it will not do:
 
 - **Cross sessions.** The journal is keyed to the session that wrote it, so a run id from another session gives `No workflow run "<id>" in this session.` Within one session the id survives `/reload`, a restart and `pi --continue`, because the session records each run. If the journal itself is gone (it lives in the OS temp dir, which a reboot clears), the resume runs every agent live and says `Nothing to replay`.
-- **Resume a live run.** Stop it from `/agents → Workflows` first; while it is running you get `Workflow "<id>" is still running.`
+- **Resume a live run.** Stop it first, from `/agents → Workflows` or from another extension with `subagents:rpc:workflow_stop`; while it is running you get `Workflow "<id>" is still running.`
 - **Replay a failure.** A journaled failure ends the prefix, so resuming a run that died at agent 5 retries exactly agent 5. That is the point.
 - **Replay a run that used `agent({ resume })` at all.** A replayed agent is text from a file rather than a live child, so there would be no conversation left for a later `resume` to continue.
 
@@ -486,7 +486,7 @@ Concurrency is capped at `max(1, min(16, cpus - 2))`. Queued agents start as slo
 - **No UI that lists or launches saved workflows.** The inspector shows this session's runs.
 - **No scheduled workflows.** The scheduler runs agents, not workflows.
 - **Results are not persisted** beyond the journal and the transcript card.
-- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus. It can be *observed*: the run emits `subagents:workflow_started` / `subagents:workflow_settled`, another extension pulls its live detail with `subagents:rpc:workflow_get` / `workflow_list`, and its agents ride the lifecycle events with a `workflowId` — but `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md).
+- **No driving one from another extension.** A workflow cannot be started or steered over the `pi.events` bus. It can be stopped, with `subagents:rpc:workflow_stop`, and *observed*: the run emits `subagents:workflow_started` / `subagents:workflow_settled`, another extension pulls its live detail with `subagents:rpc:workflow_get` / `workflow_list`, and its agents ride the lifecycle events with a `workflowId` — but `subagents:rpc:stop` refuses them. See [`rpc.md`](rpc.md).
 
 The sandbox is a determinism and accident boundary, not a defence against a deliberately hostile script: the injected globals are host closures, and disabled code generation is what actually stops one being used to compile anything.
 

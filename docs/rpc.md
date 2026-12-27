@@ -1,6 +1,6 @@
 # Driving subagents from another extension
 
-Another pi extension can spawn a subagent, listen for subagent completion, read the result, steer and stop the run — all over the `pi.events` bus, without importing this package directly. Nine request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:steer`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), one per-message usage event (`subagents:usage`), three child-session events (`subagents:child:session-created`, `:bound`, `:disposed`), one terminal `subagents:disposed`, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
+Another pi extension can spawn a subagent, listen for subagent completion, read the result, steer and stop the run — all over the `pi.events` bus, without importing this package directly. Ten request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:steer`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`, `subagents:rpc:workflow_stop`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), one per-message usage event (`subagents:usage`), three child-session events (`subagents:child:session-created`, `:bound`, `:disposed`), one terminal `subagents:disposed`, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
 
 The thing worth understanding up front is that **the bus is in-process.** Every "RPC" call here is a synchronous `pi.events.emit` into the same event loop, and every reply comes back the same way. That single fact explains most of what follows: why `signal` and the `on*` callbacks work on a spawn payload at all, why a `consume` fired inside a `subagents:completed` handler lands *before* the notification decision has been made, and why none of this survives a real process boundary.
 
@@ -8,7 +8,7 @@ For the channel list, the reply envelope, the per-channel snippets and the event
 
 ## The surface at a glance
 
-Everything goes through `pi.events`. The lifecycle events push one agent shape, `SubagentInfo` (`toSubagentInfo` in `src/subagent-info.ts`). `get` and `list` return the same shape on request. `spawn`, `steer`, `consume` and `stop` act on an agent. A `SubagentWorkflow` run gets two lifecycle events of its own, carrying `WorkflowInfo` (`toWorkflowInfo` in `src/workflow-info.ts`); its live per-agent detail is pulled through `workflow_get`/`workflow_list`, never pushed. Every request gets its answer on its own `:reply:<requestId>` channel.
+Everything goes through `pi.events`. The lifecycle events push one agent shape, `SubagentInfo` (`toSubagentInfo` in `src/subagent-info.ts`). `get` and `list` return the same shape on request. `spawn`, `steer`, `consume` and `stop` act on an agent. A `SubagentWorkflow` run gets two lifecycle events of its own, carrying `WorkflowInfo` (`toWorkflowInfo` in `src/workflow-info.ts`); its live per-agent detail is pulled through `workflow_get`/`workflow_list`, never pushed, and `workflow_stop` ends the run. Every request gets its answer on its own `:reply:<requestId>` channel.
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
     M["AgentManager<br/>top-level, nested, workflow records"]
     I["toSubagentInfo()"]
   end
-  C -- "subagents:rpc:ping / spawn / steer / consume / stop / get / list /<br/>workflow_get / workflow_list" --> R
+  C -- "subagents:rpc:ping / spawn / steer / consume / stop / get / list /<br/>workflow_get / workflow_list / workflow_stop" --> R
   R -- "subagents:rpc:CHANNEL:reply:REQUESTID<br/>{ success, data? } or { success: false, error }<br/>ping: { version: 2, features }" --> C
   R --> M
   M --> I
@@ -111,11 +111,13 @@ Every failure reaches the caller as `{ success: false, error }`, where `error` i
 | ``Cannot run with isolation: "worktree" — not a git repo, no commits yet, or `git worktree add` failed. Initialize git and commit at least once, or omit `isolation`.`` | `AgentManager.startAgent`, surfaced through `awaitStartup`. Every git failure ends here: `createWorktree` (`src/worktree.ts`) catches git's own error and returns nothing |
 | `Agent not found` | stop handler, `src/cross-extension-rpc.ts` |
 | `Agent is owned by another agent or workflow` | stop handler |
-| `settleTimeoutMs must be a number of milliseconds` | stop handler — `settleTimeoutMs` is set but is not a finite number. Checked before the abort, so nothing is stopped |
+| `settleTimeoutMs must be a number of milliseconds` | stop and workflow_stop handlers — `settleTimeoutMs` is set but is not a finite number. Checked before the abort, so nothing is stopped |
 | `Agent is not running` | stop handler. The agent exists, has finished, and nothing below it is still running |
 | `Agent not found or still running` | consume handler |
 | `Steer message must be a non-empty string` | steer handler — `message` missing, not a string, or whitespace |
 | `Agent not found` / `Agent is owned by another agent or workflow` / `Agent is not running` | steer handler — same lookup, ownership guard and settled check as stop |
+| `Workflow not found` | workflow_get and workflow_stop handlers — no run with this id, live or saved |
+| `Workflow is not running` | workflow_stop handler. The run has finished and nothing of it is still running, or it is known only from its saved record |
 
 Three things the table cannot show:
 
@@ -159,6 +161,8 @@ sequenceDiagram
   end
   Note over C: start replacement work here, not on subagents:failed
 ```
+
+`subagents:rpc:workflow_stop` stops a whole `SubagentWorkflow` run, with the same `settleTimeoutMs`, the same `{ settled }` reply and the same way of sending it again. It waits for the run itself, for each agent it is spawning, resuming or gating, and for every agent below those. After `settled: true` the run's status and saved record are final, and none of its agents can make another tool call. The run still reports to the parent as any stopped run does, once. One limit: a stop signals only the shell a `gate` command runs in. Something that shell started can outlive it. A gate that ignores SIGTERM is killed 5 s after the stop on pi 1.5.0 and later; on older versions it runs until it exits, even past its time limit.
 
 ## Ownership
 
@@ -384,6 +388,7 @@ Everything added since kept version `2`, because each addition left existing cal
 | `workflow-logs` | `workflow_get` returns the script's `log()` lines as `logs` |
 | `saved-records` | `get` and `workflow_get` answer from the session's saved records once an agent or run is no longer in memory (`saved: true`), and both carry `stopReason` |
 | `child-sessions` | `subagents:child:session-created`, `:bound` and `:disposed` fire for every agent's session (see [Child sessions](#child-sessions)) |
+| `workflow-stop` | `subagents:rpc:workflow_stop` exists (see [Stopping](#stopping)) |
 
 Check with `features.includes(...)`. Entries are only ever added, so a feature present today stays present. A reply without `features` comes from an older build. Model scope and stop's ownership check are older than `features` and have no entry.
 
@@ -403,7 +408,8 @@ This document has no test of its own, so it is worth knowing which claims are ac
 
 | Test | Level | Pins |
 |---|---|---|
-| `test/cross-extension-rpc.test.ts` | Mocked `SpawnCapable` / `WorkflowReader` | Envelope shape, per-channel error strings (including steer's and `workflow_get`'s), the `features` list, `workflow_get`/`workflow_list` replies, model resolution and scope enforcement |
+| `test/cross-extension-rpc.test.ts` | Mocked `SpawnCapable` / `WorkflowReader` | Envelope shape, per-channel error strings (including steer's and `workflow_get`'s), the `features` list, `workflow_get`/`workflow_list` replies, `workflow_stop`'s replies, errors and time limit, model resolution and scope enforcement |
+| `test/workflow-stop.test.ts` | Mocked `runAgent` / `resumeAgent`, real manager, workflow runtime and extension factory | What `workflow_stop` waits for (agents, a resume, a gate, a nested background agent), stopping again, `Workflow is not running`, and one notification to the parent |
 | `test/workflow-info.test.ts` | Pure builder | The `WorkflowInfo` / `WorkflowDetail` field sets, omit-not-`undefined`, the `WorkflowAgentInfo` whitelist |
 | `test/rpc-lifecycle-gating.test.ts` | Real extension factory | Nothing wired at factory time, everything once at `session_start`, and live widget activity for RPC spawns ([#142](https://github.com/tintinweb/pi-subagents/issues/142)/[#181](https://github.com/tintinweb/pi-subagents/pull/181)) |
 | `test/rpc-result-consumption.test.ts` | Real delivery path | The notification firing, and not firing, around `consume` |
@@ -417,4 +423,4 @@ Not pinned anywhere, so treat them as descriptions rather than contracts: the `S
 
 Read it for the shape of the whole loop: waiting on `subagents:ready`, keeping an id-keyed map of outstanding spawns, resolving each from the `subagents:completed` / `subagents:failed` handler, and consuming the result in the same synchronous handler that reports it.
 
-If what you want is many coordinated agents rather than one, hand a script to [`SubagentWorkflow`](workflows.md) instead of fanning out over `subagents:rpc:spawn` — and note that a workflow's agents are not yours: you can watch them on the lifecycle events (they carry `workflowId`), but `subagents:rpc:stop` refuses them. The run itself announces `subagents:workflow_started` and `subagents:workflow_settled`, enough to know it is going; pull its live detail with `subagents:rpc:workflow_get` (see [Observing workflow runs](#observing-workflow-runs)).
+If what you want is many coordinated agents rather than one, hand a script to [`SubagentWorkflow`](workflows.md) instead of fanning out over `subagents:rpc:spawn` — and note that a workflow's agents are not yours: you can watch them on the lifecycle events (they carry `workflowId`), but `subagents:rpc:stop` refuses them. You can stop the whole run with `subagents:rpc:workflow_stop`. The run itself announces `subagents:workflow_started` and `subagents:workflow_settled`, enough to know it is going; pull its live detail with `subagents:rpc:workflow_get` (see [Observing workflow runs](#observing-workflow-runs)).

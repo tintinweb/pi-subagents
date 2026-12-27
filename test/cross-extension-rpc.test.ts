@@ -46,6 +46,9 @@ describe("cross-extension RPC", () => {
     workflows = {
       get: vi.fn().mockReturnValue(undefined),
       list: vi.fn().mockReturnValue([]),
+      isSettling: vi.fn().mockReturnValue(true),
+      abort: vi.fn(),
+      waitForSettled: vi.fn().mockResolvedValue(true),
     };
     ctx = { session: true };
     deps = { events, pi: { events }, getCtx: () => ctx, manager, workflows };
@@ -70,7 +73,7 @@ describe("cross-extension RPC", () => {
       expect([...FEATURES]).toEqual([
         "consume", "steer", "get", "list", "owned-lifecycle", "stop-settles", "settling", "notification-pending",
         "workflow-events", "workflow-get", "workflow-list", "workflow-result", "workflow-args", "workflow-logs",
-        "saved-records", "child-sessions",
+        "saved-records", "child-sessions", "workflow-stop",
       ]);
     });
 
@@ -153,6 +156,74 @@ describe("cross-extension RPC", () => {
 
       await new Promise((r) => setTimeout(r, 20));
       expect(reply).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- workflow_stop ---
+
+  describe("workflow_stop RPC", () => {
+    const stopReply = async (params: Record<string, unknown>) => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:workflow_stop:reply:req-ws", reply);
+      events.emit("subagents:rpc:workflow_stop", { requestId: "req-ws", ...params });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      return reply.mock.calls[0][0];
+    };
+
+    beforeEach(() => {
+      vi.mocked(workflows.get).mockImplementation((id) => (id === "wf_1" ? ({ id } as WorkflowDetail) : undefined));
+    });
+
+    it("reports 'Workflow not found' for an unknown id", async () => {
+      expect(await stopReply({ workflowId: "nope" })).toEqual({ success: false, error: "Workflow not found" });
+      expect(workflows.abort).not.toHaveBeenCalled();
+    });
+
+    it("reports 'Workflow is not running' when nothing of the run is left", async () => {
+      vi.mocked(workflows.isSettling).mockReturnValue(false);
+
+      expect(await stopReply({ workflowId: "wf_1" })).toEqual({ success: false, error: "Workflow is not running" });
+      expect(workflows.abort).not.toHaveBeenCalled();
+    });
+
+    it.each([[true], [false]])("aborts the run and replies settled %s as the wait does", async (settled) => {
+      vi.mocked(workflows.waitForSettled).mockResolvedValue(settled);
+
+      expect(await stopReply({ workflowId: "wf_1" })).toEqual({ success: true, data: { settled } });
+      expect(workflows.abort).toHaveBeenCalledWith("wf_1");
+    });
+
+    // The same bounds as the stop RPC's own table.
+    it.each([
+      [undefined, STOP_SETTLE_TIMEOUT_MS],
+      [20, 20],
+      [0, 0],
+      [-5, 0],
+      [STOP_SETTLE_TIMEOUT_MAX_MS + 1, STOP_SETTLE_TIMEOUT_MAX_MS],
+    ])("waits settleTimeoutMs %s as %s ms", async (given, used) => {
+      await stopReply({ workflowId: "wf_1", settleTimeoutMs: given });
+
+      expect(workflows.waitForSettled).toHaveBeenCalledWith("wf_1", used);
+    });
+
+    it.each([["5000"], [Number.NaN], [Number.POSITIVE_INFINITY], [null]])("rejects settleTimeoutMs %s without aborting", async (given) => {
+      expect(await stopReply({ workflowId: "wf_1", settleTimeoutMs: given })).toEqual({
+        success: false, error: "settleTimeoutMs must be a number of milliseconds",
+      });
+      expect(workflows.abort).not.toHaveBeenCalled();
+    });
+
+    it("unsub stops responding to workflow_stop", async () => {
+      const { unsubWorkflowStop } = registerRpcHandlers(deps);
+      unsubWorkflowStop();
+      const reply = vi.fn();
+      events.on("subagents:rpc:workflow_stop:reply:req-ws2", reply);
+      events.emit("subagents:rpc:workflow_stop", { requestId: "req-ws2", workflowId: "wf_1" });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reply).not.toHaveBeenCalled();
+      expect(workflows.abort).not.toHaveBeenCalled();
     });
   });
 

@@ -1,9 +1,9 @@
 /**
  * Cross-extension RPC handlers for the subagents extension.
  *
- * Exposes ping, spawn, stop, consume, steer, get, list, workflow_get, and
- * workflow_list RPCs over the pi.events event bus, using per-request scoped
- * reply channels.
+ * Exposes ping, spawn, stop, consume, steer, get, list, workflow_get,
+ * workflow_list, and workflow_stop RPCs over the pi.events event bus, using
+ * per-request scoped reply channels.
  *
  * Reply envelope follows pi-mono convention:
  *   success → { success: true, data?: T }
@@ -37,12 +37,13 @@ export const PROTOCOL_VERSION = 2;
 
 /**
  * How long `subagents:rpc:stop` waits for the stopped agent and the agents it
- * owns to settle before replying `{ settled: false }`. Below the 10 s pi-tasks
- * gives the stop reply, so a slow settle never reads to it as a failed stop.
+ * owns to settle before replying `{ settled: false }`, and `workflow_stop` for
+ * a run and its agents. Below the 10 s pi-tasks gives the stop reply, so a slow
+ * settle never reads to it as a failed stop.
  */
 export const STOP_SETTLE_TIMEOUT_MS = 5_000;
 
-/** The largest `settleTimeoutMs` a `subagents:rpc:stop` caller can ask for. */
+/** The largest `settleTimeoutMs` a `stop` or `workflow_stop` caller can ask for. */
 export const STOP_SETTLE_TIMEOUT_MAX_MS = 60_000;
 
 /**
@@ -68,6 +69,7 @@ export const FEATURES = [
   "workflow-logs",
   "saved-records",
   "child-sessions",
+  "workflow-stop",
 ] as const;
 
 /** Minimal AgentManager interface needed by the spawn/stop/consume RPCs. */
@@ -119,7 +121,10 @@ export interface SpawnCapable {
   steer(id: string, message: string): boolean;
 }
 
-/** Read-only snapshots of workflow runs, for `workflow_get` / `workflow_list`. */
+/**
+ * Workflow runs: snapshots for `workflow_get` / `workflow_list`, and what
+ * `workflow_stop` needs to end one.
+ */
 export interface WorkflowReader {
   /**
    * One run's live detail (summary + per-agent snapshot), or its saved record
@@ -128,6 +133,19 @@ export interface WorkflowReader {
   get(id: string): WorkflowDetail | undefined;
   /** Every current run, summary only. */
   list(): WorkflowInfo[];
+  /**
+   * Whether the run, one of its host calls, or an agent of the run or below it
+   * has not ended yet, whatever the run's status says. False for a run known
+   * only from its saved record.
+   */
+  isSettling(id: string): boolean;
+  /** Signal the run to stop. Harmless when repeated. */
+  abort(id: string): void;
+  /**
+   * Resolves true once nothing `isSettling` covers is left, false if
+   * `timeoutMs` passes first.
+   */
+  waitForSettled(id: string, timeoutMs: number): Promise<boolean>;
 }
 
 export interface RpcDeps {
@@ -148,6 +166,7 @@ export interface RpcHandle {
   unsubList: () => void;
   unsubWorkflowGet: () => void;
   unsubWorkflowList: () => void;
+  unsubWorkflowStop: () => void;
 }
 
 /**
@@ -175,7 +194,7 @@ function handleRpc<P extends { requestId: string }>(
 }
 
 /**
- * Register ping, spawn, stop, consume, steer, get, and list RPC handlers on the event bus.
+ * Register every RPC handler listed in the file header on the event bus.
  * Returns unsub functions for cleanup.
  */
 export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
@@ -261,12 +280,17 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     if (!isTopLevelAgent(record)) throw new Error("Agent is owned by another agent or workflow");
   };
 
+  /** The wait both stop handlers use: validated, defaulted and clamped. */
+  const resolveSettleTimeout = (settleTimeoutMs: unknown): number => {
+    if (settleTimeoutMs !== undefined && (typeof settleTimeoutMs !== "number" || !Number.isFinite(settleTimeoutMs))) {
+      throw new Error("settleTimeoutMs must be a number of milliseconds");
+    }
+    return Math.min(Math.max(settleTimeoutMs ?? STOP_SETTLE_TIMEOUT_MS, 0), STOP_SETTLE_TIMEOUT_MAX_MS);
+  };
+
   const unsubStop = handleRpc<{ requestId: string; agentId: string; settleTimeoutMs?: unknown }>(
     events, "subagents:rpc:stop", async ({ agentId, settleTimeoutMs }) => {
-      if (settleTimeoutMs !== undefined && (typeof settleTimeoutMs !== "number" || !Number.isFinite(settleTimeoutMs))) {
-        throw new Error("settleTimeoutMs must be a number of milliseconds");
-      }
-      const timeoutMs = Math.min(Math.max(settleTimeoutMs ?? STOP_SETTLE_TIMEOUT_MS, 0), STOP_SETTLE_TIMEOUT_MAX_MS);
+      const timeoutMs = resolveSettleTimeout(settleTimeoutMs);
       assertOwned(agentId);
       // `abort` returns false for a record that is neither running nor queued.
       // If its tree is still settling, this is a repeat stop after
@@ -362,8 +386,22 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     return { workflows: workflows.list() };
   });
 
+  // Stops a whole run, where `stop` refuses its agents one by one: the run is
+  // the session's own, and ending it leaves no script waiting on a lost step.
+  // `isSettling` rather than the status decides "not running", so a repeat stop
+  // after `settled: false` waits again.
+  const unsubWorkflowStop = handleRpc<{ requestId: string; workflowId: string; settleTimeoutMs?: unknown }>(
+    events, "subagents:rpc:workflow_stop", async ({ workflowId, settleTimeoutMs }) => {
+      const timeoutMs = resolveSettleTimeout(settleTimeoutMs);
+      if (!workflows.get(workflowId)) throw new Error("Workflow not found");
+      if (!workflows.isSettling(workflowId)) throw new Error("Workflow is not running");
+      workflows.abort(workflowId);
+      return { settled: await workflows.waitForSettled(workflowId, timeoutMs) };
+    },
+  );
+
   return {
     unsubPing, unsubSpawn, unsubStop, unsubConsume, unsubSteer, unsubGet, unsubList,
-    unsubWorkflowGet, unsubWorkflowList,
+    unsubWorkflowGet, unsubWorkflowList, unsubWorkflowStop,
   };
 }

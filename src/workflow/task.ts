@@ -88,6 +88,8 @@ export interface WorkflowTask {
   logs: string[];
 
   abortController: AbortController;
+  /** The run itself and its host calls that have not ended: what a stop waits for. */
+  inFlight: Set<Promise<unknown>>;
   startTime: number;
   endTime?: number;
   /** Excluded from the elapsed clock the header shows. */
@@ -100,6 +102,14 @@ export interface WorkflowTask {
   failures?: string[];
   /** `session_end`: killed by the session shutting down, not by the user. */
   stopReason?: "session_end";
+}
+
+/** Keep `call` in `calls` until it settles, either way. Returns `call` itself. */
+export function trackInFlight<T>(calls: Set<Promise<unknown>>, call: Promise<T>): Promise<T> {
+  calls.add(call);
+  const done = () => { calls.delete(call); };
+  call.then(done, done);
+  return call;
 }
 
 export function createWorkflowTask(init: {
@@ -138,6 +148,7 @@ export function createWorkflowTask(init: {
     totalToolCalls: 0,
     logs: [],
     abortController: new AbortController(),
+    inFlight: new Set(),
     startTime: init.startTime ?? Date.now(),
     totalPausedMs: 0,
   };
