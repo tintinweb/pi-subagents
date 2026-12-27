@@ -5,7 +5,7 @@
  * User agents override defaults with the same name. Disabled agents are kept but excluded from spawning.
  */
 
-import { createCodingTools, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
+import { createCodingTools, createPowerShellTool, createReadOnlyTools } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import type { ToolDescriptionMode } from "./settings.js";
 import type { AgentConfig } from "./types.js";
@@ -20,6 +20,14 @@ import type { AgentConfig } from "./types.js";
  */
 export const BUILTIN_TOOL_NAMES: string[] = [
   ...new Set([...createCodingTools("."), ...createReadOnlyTools(".")].map((t) => t.name)),
+];
+
+/**
+ * All known built-in tool names, including optional built-ins pi registers
+ * alongside the defaults (`powershell`).
+ */
+export const KNOWN_BUILTIN_TOOL_NAMES: string[] = [
+  ...new Set([...BUILTIN_TOOL_NAMES, createPowerShellTool(".").name]),
 ];
 
 /** Unified runtime registry of all agents (defaults + user-defined). */

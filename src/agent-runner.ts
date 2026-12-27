@@ -22,7 +22,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { abortable } from "./abortable.js";
-import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType, KNOWN_BUILTIN_TOOL_NAMES } from "./agent-types.js";
 import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
@@ -949,6 +949,21 @@ export async function runAgent(
   const deniedNames = [...(agentConfig?.disallowedTools ?? []), ...(deniedToolNames(options.disallowedTools) ?? [])];
   const disallowedSet = deniedNames.length > 0 ? new Set(deniedNames) : undefined;
 
+  // Default agents carry `bash` statically, so a host whose active shell tool
+  // is `powershell` without `bash` leaves them with no shell (#505). Match the
+  // parent's active shell tool unless `bash` was explicitly denied.
+  if (
+    (agentConfig?.builtinToolNames === undefined || agentConfig?.isDefault === true) &&
+    toolNames.includes("bash") &&
+    !toolNames.includes("powershell") &&
+    !disallowedSet?.has("bash")
+  ) {
+    const parentActive = options.pi.getActiveTools?.();
+    if (parentActive?.includes("powershell") && !parentActive.includes("bash")) {
+      toolNames = toolNames.map((n) => (n === "bash" ? "powershell" : n));
+    }
+  }
+
   // Persistent memory: detect write capability and branch accordingly.
   // Account for disallowedTools — a tool in the base set but on the denylist is not truly available.
   if (agentConfig?.memory) {
@@ -1147,7 +1162,7 @@ export async function runAgent(
   // this produced a silently broken agent (#75) — pi-mono accepted the bogus name
   // into the allowlist, then dropped it at registration with no signal back.
   if (agentConfig?.builtinToolNames?.length) {
-    const knownBuiltins = new Set(BUILTIN_TOOL_NAMES);
+    const knownBuiltins = new Set(KNOWN_BUILTIN_TOOL_NAMES);
     for (const name of agentConfig.builtinToolNames) {
       if (!knownBuiltins.has(name)) {
         options.onToolActivity?.({
@@ -1267,7 +1282,7 @@ export async function runAgent(
       .extensions.filter((e) => e.path !== `<inline:${SCOPE_GATE_NAME}>`)
       .flatMap((e) => extensionCanonicalNames(e.path)),
   );
-  const unrecognized = agentConfig?.builtinToolNames?.filter((n) => !BUILTIN_TOOL_NAMES.includes(n)) ?? [];
+  const unrecognized = agentConfig?.builtinToolNames?.filter((n) => !KNOWN_BUILTIN_TOOL_NAMES.includes(n)) ?? [];
   const unmatched = [...extNames].filter((n) => !loadedNames.has(n));
   // `extensions: false` and `isolated` load nothing, so `loadedNames` is empty then.
   const extensionToolsPossible =
@@ -1275,7 +1290,7 @@ export async function runAgent(
     (extNames.size === 0 || unmatched.length < extNames.size || !!agentConfig?.mcpToolPatterns);
   if (
     (unrecognized.length > 0 || unmatched.length > 0) &&
-    toolNames.every((n) => !BUILTIN_TOOL_NAMES.includes(n) || disallowedSet?.has(n)) &&
+    toolNames.every((n) => !KNOWN_BUILTIN_TOOL_NAMES.includes(n) || disallowedSet?.has(n)) &&
     readmitToolNames.size === 0 &&
     !extensionToolsPossible
   ) {
@@ -1343,7 +1358,7 @@ export async function runAgent(
       EXCLUDED_TOOL_NAMES.filter((t) => !nestedToolNames.has(t)),
     );
     // Keep only the built-ins the agent asked for — deny the rest.
-    for (const name of BUILTIN_TOOL_NAMES) {
+    for (const name of KNOWN_BUILTIN_TOOL_NAMES) {
       if (!builtinToolNameSet.has(name)) denyTools.add(name);
     }
     if (disallowedSet) {

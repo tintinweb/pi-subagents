@@ -11,6 +11,7 @@ import {
   getUserAgentNames,
   isDefaultsDisabled,
   isValidType,
+  KNOWN_BUILTIN_TOOL_NAMES,
   NO_FALLBACK,
   registerAgents,
   resolveEnabledTypeIn,
@@ -401,6 +402,15 @@ describe("agent type registry", () => {
 
     it("has no duplicate entries", () => {
       expect(new Set(BUILTIN_TOOL_NAMES).size).toBe(BUILTIN_TOOL_NAMES.length);
+    });
+
+    it("KNOWN_BUILTIN_TOOL_NAMES includes powershell alongside the default built-ins", () => {
+      for (const name of BUILTIN_TOOL_NAMES) {
+        expect(KNOWN_BUILTIN_TOOL_NAMES).toContain(name);
+      }
+      expect(KNOWN_BUILTIN_TOOL_NAMES).toContain("powershell");
+      expect(BUILTIN_TOOL_NAMES).not.toContain("powershell");
+      expect(new Set(KNOWN_BUILTIN_TOOL_NAMES).size).toBe(KNOWN_BUILTIN_TOOL_NAMES.length);
     });
   });
 });
