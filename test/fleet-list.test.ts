@@ -1,5 +1,5 @@
-import { Editor, type OverlayOptions, type TuiMode, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
-import { describe, expect, it, vi } from "vitest";
+import { Editor, KeybindingsManager, type OverlayOptions, setKeybindings, TUI_KEYBINDINGS, type TuiMode, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentManager } from "../src/agent-manager.js";
 import { registerAgents } from "../src/agent-types.js";
 import type { AgentConfig, AgentRecord, ViewerMarkdownMode } from "../src/types.js";
@@ -360,6 +360,97 @@ describe("FleetList navigation", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("FleetList custom tui.select.* keybindings (#521)", () => {
+  const CTRL_N = "\x0e";
+  const CTRL_P = "\x10";
+
+  /** The `❯` row's text, or undefined while the list is not navigating. */
+  const cursorRow = (h: Harness): string | undefined => h.render().find(l => l.includes("❯"));
+
+  function twoAgents(): Harness {
+    return harness([
+      makeRecord({ id: "a1", description: "one" }),
+      makeRecord({ id: "a2", description: "two" }),
+    ]);
+  }
+
+  afterEach(() => setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS)));
+
+  it("activates and moves with the configured up/down keys", () => {
+    setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, {
+      "tui.select.up": ["up", "ctrl+p"],
+      "tui.select.down": ["down", "ctrl+n"],
+    }));
+    const h = twoAgents();
+    expect(h.press(CTRL_N)).toEqual({ consume: true }); // activate → main
+    expect(cursorRow(h)).toContain("main");
+    expect(h.press(CTRL_N)).toEqual({ consume: true });
+    expect(cursorRow(h)).toContain("one");
+    h.press(DOWN); // the arrows stay bound beside them
+    expect(cursorRow(h)).toContain("two");
+    expect(h.press(CTRL_P)).toEqual({ consume: true });
+    expect(cursorRow(h)).toContain("one");
+    h.press(UP);
+    expect(h.press(CTRL_P)).toEqual({ consume: true }); // above main → back to the prompt
+    expect(cursorRow(h)).toBeUndefined();
+  });
+
+  it("leaves ctrl+n/ctrl+p to the editor when they are not bound", () => {
+    const h = twoAgents();
+    expect(h.press(CTRL_N)).toBeUndefined();
+    h.press(DOWN);
+    expect(h.press(CTRL_P)).toBeUndefined();
+    expect(cursorRow(h)).toBeUndefined();
+  });
+
+  it("keeps Enter as Enter when ctrl+m is bound, since both arrive as \\r", () => {
+    setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": ["down", "ctrl+m"] }));
+    const h = twoAgents();
+    expect(h.press(ENTER)).toBeUndefined(); // the prompt's own Enter, not an activation
+    h.press(DOWN);
+    h.press("\x1b[109;5u"); // ctrl+m under the kitty protocol, where it is distinct
+    expect(cursorRow(h)).toContain("one");
+    expect(h.press(ENTER)).toEqual({ consume: true });
+    expect(h.overlayOpened()).toBe(true);
+  });
+
+  it("moves on \\n when ctrl+j is bound to down, and still opens on Enter", () => {
+    setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": ["down", "ctrl+j"] }));
+    const h = twoAgents();
+    // ctrl+j without the kitty protocol; pi-tui also reads it as Enter, but
+    // the direction is checked first, as in its SelectList.
+    expect(h.press("\n")).toEqual({ consume: true }); // activate → main
+    expect(h.press("\n")).toEqual({ consume: true });
+    expect(cursorRow(h)).toContain("one");
+    expect(h.overlayOpened()).toBe(false);
+    expect(h.press(ENTER)).toEqual({ consume: true });
+    expect(h.overlayOpened()).toBe(true);
+  });
+
+  it("does not move on the arrows when up/down are bound without them", () => {
+    setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.up": "ctrl+p", "tui.select.down": "ctrl+n" }));
+    const h = twoAgents();
+    expect(h.press(DOWN)).toBeUndefined(); // does not enter the list either
+    for (const arrow of [DOWN, UP]) {
+      h.press(CTRL_N);
+      h.press(CTRL_N);
+      expect(cursorRow(h)).toContain("one");
+      expect(h.press(arrow)).toBeUndefined(); // any unbound key goes back to the prompt
+      expect(cursorRow(h)).toBeUndefined();
+    }
+  });
+
+  it("does not activate on a bound key that types text, but moves with it once active", () => {
+    setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": ["down", "j"] }));
+    const h = twoAgents();
+    expect(h.press("j")).toBeUndefined();
+    expect(h.press("\x1b[106u")).toBeUndefined(); // the same key under the kitty protocol
+    h.press(DOWN);
+    expect(h.press("j")).toEqual({ consume: true });
+    expect(cursorRow(h)).toContain("one");
   });
 });
 

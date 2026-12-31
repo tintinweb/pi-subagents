@@ -4,7 +4,8 @@
  * Shows `main` + each running/queued subagent as a navigable list, nested
  * subagents indented under their parent (`├`/`└`). Pressing ↓ (or ←) at an empty
  * prompt activates the list; ↑/↓ move the `❯` cursor, Enter opens the selected
- * agent's live conversation overlay, Esc returns to the prompt. `●` marks the view
+ * agent's live conversation overlay, Esc returns to the prompt. ↑/↓ are whatever
+ * the user bound to `tui.select.up`/`tui.select.down`. `●` marks the view
  * in front (`main`, or the open overlay's agent). In pi's fullscreen mode the mouse
  * works too: hover moves the cursor, a click opens the row.
  * A viewer stays open when its agent finishes; finished agents linger briefly in the list.
@@ -14,7 +15,7 @@
  * can `consume` keys — gated on `getEditorText() === ""` so normal typing is untouched.
  */
 
-import { isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { decodeKittyPrintable, getKeybindings, isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, type TuiMouseEvent, type TuiMouseEventResult, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { hasAgentBadge, renderAgentName } from "../agent-color.js";
 import type { AgentManager } from "../agent-manager.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
@@ -76,6 +77,21 @@ export interface FleetWorkflow {
   tokens: number;
 }
 
+/**
+ * Whether `data` is a key the user bound to `tui.select.up`/`down`. Widgets are
+ * not handed a keybindings manager, so this reads pi's global one, live, as
+ * pi-tui's own `SelectList` does. A bare `\r` never matches: without the kitty
+ * protocol a bound ctrl+m sends the same byte as Enter, and Enter must win.
+ */
+function matchesSelect(data: string, id: "tui.select.up" | "tui.select.down"): boolean {
+  return data !== "\r" && getKeybindings().matches(data, id);
+}
+
+/** Whether `data` is a key that types a character, raw or kitty-encoded. */
+function isPrintable(data: string): boolean {
+  return (data.length === 1 && data >= " ") || decodeKittyPrintable(data) !== undefined;
+}
+
 type MainEntry = { kind: "main" };
 /** `prefix` is the tree glyphs before the dot: `""` at top level, `├ `/`└ ` (plus `│ ` continuations) below. */
 type AgentEntry = { kind: "agent"; record: AgentRecord; prefix: string };
@@ -131,7 +147,7 @@ export class FleetList {
   private timer: ReturnType<typeof setInterval> | undefined;
 
   private enabled = true;
-  /** Whether arrow keys currently navigate the list (vs. flow to the editor). */
+  /** Whether keys currently navigate the list (vs. flow to the editor). */
   private active = false;
   /** 0 = `main`, 1..N = subagents. */
   private selectedIndex = 0;
@@ -427,8 +443,9 @@ export class FleetList {
     }
 
     if (!this.active) {
-      // Activate: ↓ or ← at an empty prompt moves focus into the list.
-      const isActivator = matchesKey(data, "down") || matchesKey(data, "left");
+      // Activate: ↓ or ← at an empty prompt moves focus into the list. A bound
+      // letter (vim's `j`) does not, or no prompt could start with it.
+      const isActivator = (matchesSelect(data, "tui.select.down") && !isPrintable(data)) || matchesKey(data, "left");
       // Gated on the roster, not the agents: a session whose only row is a
       // workflow run still has somewhere to go, and requiring an agent would
       // render the row but refuse to move into it.
@@ -441,16 +458,16 @@ export class FleetList {
       return undefined;
     }
 
-    // Active — arrows navigate, Enter opens, Esc / Up-past-top exits. Resolve
+    // Active — up/down navigate, Enter opens, Esc / Up-past-top exits. Resolve
     // first: the roster may have changed since the last tick's update().
     this.clampSelection();
-    if (matchesKey(data, "down")) {
+    if (matchesSelect(data, "tui.select.down")) {
       const max = this.roster().length - 1;
       this.selectedIndex = Math.min(max, this.selectedIndex + 1);
       this.update();
       return { consume: true };
     }
-    if (matchesKey(data, "up")) {
+    if (matchesSelect(data, "tui.select.up")) {
       if (this.selectedIndex === 0) { this.deactivate(); return { consume: true }; }
       this.selectedIndex -= 1;
       this.update();
