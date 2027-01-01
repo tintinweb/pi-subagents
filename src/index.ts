@@ -1113,19 +1113,19 @@ export default function (pi: ExtensionAPI) {
     // Never hijack text the extension layer itself submitted (pi.sendMessage,
     // scheduled prompts) — only something a person typed can be a mention.
     if (event.source === "extension" || !isAgentMentionsEnabled()) return { action: "continue" };
-    // Claiming the turn is TUI only, matching the `@` completion that teaches
-    // the syntax. Pi defaults `session.prompt()` to source "interactive", so a
+    // Print and JSON mode never claim the turn. Pi defaults `session.prompt()` to source "interactive", so a
     // headless `pi -p "@explore …"` reaches here too — and claiming it would
     // answer with silence, which the background hold cannot fix: `handled`
     // returns from prompt() before any turn starts, so the loop that patch wraps
     // never runs (it holds subagents spawned by the Agent tool MID-turn, a
-    // different path). The agent would detach, `ctx.ui.notify` is a no-op
-    // outside the TUI, and print mode would exit having printed nothing.
-    //
-    // `model` mode has none of that problem: it queues a reminder and lets the
-    // turn run, so the answer is the model's own, printed as usual. It is the
-    // only branch allowed to act headlessly; everything else falls through to
-    // the main model exactly as it did before mentions existed.
+    // different path). Pi would dispose the session with the agent or the clone
+    // still starting, print nothing, and crash once either reported back through
+    // the stale ctx (#280).
+    if (isHeadless(ctx)) return { action: "continue" };
+    // RPC keeps its session open, so `model` mode can start an agent there.
+    // Acting directly is TUI only, matching the `@` completion that teaches the
+    // syntax; everything else falls through to the main model exactly as it did
+    // before mentions existed.
     const canDispatchDirectly = ctx.mode === "tui";
     if (!canDispatchDirectly && getAgentMentionMode() !== "model") return { action: "continue" };
 
@@ -1146,7 +1146,7 @@ export default function (pi: ExtensionAPI) {
     const resolved = manager.resolveMention(mention.handle)
       ?? (alias ? manager.resolveMention(alias) : undefined);
 
-    // Steering and resuming are direct in every mode, so headless they are not
+    // Steering and resuming are direct in every mode, so over RPC they are not
     // available at all. Falling through here rather than dropping to the start
     // path below matters: the handle names an agent that already exists, and
     // asking the model to start another one is not what was typed.

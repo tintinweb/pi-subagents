@@ -768,15 +768,29 @@ describe("letting a clone of the conversation start the agent", () => {
     expect(runMentionClone).not.toHaveBeenCalled();
   });
 
-  it("works headlessly, where the visible-turn version never could", async () => {
-    // The TUI-only guard exists because a claimed turn answers `pi -p` with
-    // silence. The clone starts a real agent whose completion still reports.
+  it.each(["print", "json"])("leaves a %s-mode prompt to the main model (#280)", async (mode) => {
+    // Claiming the turn ends the run, so pi disposes the session while the clone
+    // is still working and the clone's outcome lands on a stale ctx.
     const { lifecycle } = boot();
     cloneReturns({ spawned: true });
 
     const result = await lifecycle.get("input")(
       { type: "input", text: "@explore find the flaky test", source: "interactive" },
-      ctx({ mode: "print" }),
+      ctx({ mode }),
+    );
+    await flush();
+
+    expect(result).toEqual({ action: "continue" });
+    expect(runMentionClone).not.toHaveBeenCalled();
+  });
+
+  it("still clones in RPC mode, where the session stays open", async () => {
+    const { lifecycle } = boot();
+    cloneReturns({ spawned: true });
+
+    const result = await lifecycle.get("input")(
+      { type: "input", text: "@explore find the flaky test", source: "rpc" },
+      ctx({ mode: "rpc" }),
     );
     await flush();
 
@@ -869,8 +883,8 @@ describe("input that is not a mention", () => {
     // Pi defaults session.prompt() to source "interactive", so `pi -p "@explore
     // …"` lands in this hook too. Claiming it there would answer with silence:
     // the agent detaches, notify is a no-op outside the TUI, and print mode
-    // exits having printed nothing. Only `direct` has that problem — the model
-    // mode's headless behaviour is pinned separately below.
+    // exits having printed nothing. `model` mode's headless behaviour is pinned
+    // separately above.
     const { lifecycle } = bootDirect();
     heldRun(fakeSession());
 

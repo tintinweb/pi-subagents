@@ -8,13 +8,16 @@
  * the dead session shows up only here — as `Extension error (…)` lines, a stale
  * ctx warning, or a crash with a non-zero exit.
  *
- * The prompt-less case needs no model: with no prompt, pi never calls one. It
- * runs against whichever pi the repo has installed, so CI's floor and latest
- * jobs cover both. The rest drive a real model and are opt-in (PI_E2E_LIVE=1),
+ * The prompt-less case needs no model: with no prompt, pi never calls one. The
+ * piped-mention case answers from a local stub server. Both run against
+ * whichever pi the repo has installed, so CI's floor and latest jobs cover
+ * both. The rest drive a real model and are opt-in (PI_E2E_LIVE=1),
  * using your local `pi` login; PI_PROVIDER + PI_MODEL pin the model.
  */
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,21 +32,23 @@ const LIVE = /^(1|true|yes)$/i.test(process.env.PI_E2E_LIVE ?? "");
 interface PiRun { code: number | null; stdout: string; stderr: string }
 
 /**
- * Run the CLI with stdin closed; resolve with its exit code and output. By
- * default home and agent dir are throwaway; `env` overrides them.
+ * Run the CLI with stdin closed, or with `stdin` piped in; resolve with its exit
+ * code and output. By default home and agent dir are throwaway; `env` overrides
+ * them.
  */
-function runPi(args: string[], cwd: string, opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<PiRun> {
-  const { env = { HOME: cwd, PI_CODING_AGENT_DIR: join(cwd, "agent") }, timeoutMs = 25_000 } = opts;
+function runPi(args: string[], cwd: string, opts: { env?: NodeJS.ProcessEnv; stdin?: string; timeoutMs?: number } = {}): Promise<PiRun> {
+  const { env = { HOME: cwd, PI_CODING_AGENT_DIR: join(cwd, "agent") }, stdin, timeoutMs = 25_000 } = opts;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [PI_CLI, ...args], {
       cwd,
       env: { ...process.env, PI_E2E_LIVE: "", ...env },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
+    child.stdin?.end(stdin);
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (d) => { stdout += d; });
-    child.stderr.on("data", (d) => { stderr += d; });
+    child.stdout?.on("data", (d) => { stdout += d; });
+    child.stderr?.on("data", (d) => { stderr += d; });
     // A process that never exits is a failure, not a slow pass.
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -83,6 +88,39 @@ describe("pi CLI, print mode", () => {
       "[pi-subagents] Running workflow busy…",
       '[pi-subagents] --subagents-workflow-file under -p needs a prompt; workflow stopped. Example: pi -p --subagents-workflow-file=x.js "Report the result."',
     ]);
+  }, 30_000);
+
+  it("a piped `@plan …` is answered by the main model instead of crashing (#280)", async () => {
+    dir = mkdtempSync(join(tmpdir(), "pi-cli-e2e-"));
+    const server = createServer((_req, res) => {
+      const choice = { index: 0, delta: { role: "assistant", content: "MAIN_MODEL_ANSWER" }, finish_reason: "stop" };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ id: "stub", object: "chat.completion.chunk", choices: [choice] })}\n\ndata: [DONE]\n\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      mkdirSync(join(dir, "agent"));
+      writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({
+        providers: {
+          stub: {
+            baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+            api: "openai-completions",
+            apiKey: "unused",
+            models: [{ id: "stub" }],
+          },
+        },
+      }));
+
+      const { code, stdout, stderr } = await runPi(
+        ["-e", REPO, "--model", "stub/stub", "-p"], dir, { stdin: "@plan the migration" },
+      );
+
+      expect(code, stderr).toBe(0);
+      expect(stdout).toBe("MAIN_MODEL_ANSWER\n");
+      expect(stderr).not.toMatch(/Extension error|stale|Unhandled|ERR_/i);
+    } finally {
+      server.close();
+    }
   }, 30_000);
 });
 
